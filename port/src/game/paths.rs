@@ -2,14 +2,16 @@
 //! that move along a fixed course when the player comes by.
 //!
 //!   int32 version (-1), int32 count; then per path { int32 start chunk, end chunk, type,
-//!   flags, time (ms to run it), n; n points { float unused, x, y, z } }
+//!   lap (0: every lap), time (ms to run it; a police car's: its speed, m/s), n; n points
+//!   { float unused, x, y, z } }
 //!
 //! The course is a Catmull-Rom spline through the points (0x464950: Hermite, tangents
 //! half the neighbours' difference). Types (etappe<n>.ini [pathtypes]): 3 boat (e00_rond),
 //! 4 train (C_TREIN, sound TRAIN), 5 helicopter (C_HELI, rotor C_LBLADE), 6 random
-//! traffic, 7 plane (a_VLIEGT, sound PLANE), 13-18 police cars pulling out (PCOP: the
+//! traffic, 7 plane (a_VLIEGT, sound PLANE), 11 and 12 roads off the stage that passing
+//! traffic takes (half of it, one at a time; all of it), 13-18 police cars pulling out (PCOP: the
 //! Dutch PATH_POLITIE car, GPCOP: the German PATH_POLIZEI; DEADEND they drive off and are
-//! gone, STOPEND they stop across the road at the end, WAYPOINT they go after the player).
+//! gone, STOPEND they stop across the road at the end, WAYPOINT they join the traffic).
 
 use crate::res::archive::{rd32, rdf32, read_file_ci};
 
@@ -25,15 +27,18 @@ pub struct Path {
 	pub start: i32,
 	pub end: i32,
 	pub r#type: i32,
-	pub flags: i32,
+	/// The lap it runs in, 1 the first; 0: every lap.
+	pub lap: i32,
 	/// s
 	pub time: f32,
+	/// The same field as a police car's path has it: its speed in m/s.
+	pub speed: f32,
 	pub points: Vec<PathPoint>,
 }
 
 impl Default for Path {
 	fn default() -> Self {
-		Path { start: 0, end: 0, r#type: 0, flags: 0, time: 1.0, points: Vec::new() }
+		Path { start: 0, end: 0, r#type: 0, lap: 0, time: 1.0, speed: 0.0, points: Vec::new() }
 	}
 }
 
@@ -43,6 +48,7 @@ impl Path {
 	pub const HELICOPTER: i32 = 5;
 	pub const RANDOM_TRAFFIC: i32 = 6;
 	pub const PLANE: i32 = 7;
+	pub const EXIT_TRAFFIC: i32 = 11;
 	pub const EXIT_TRAFFIC_ALWAYS: i32 = 12;
 	pub const PCOP_DEADEND: i32 = 13;
 	pub const PCOP_STOPEND: i32 = 14;
@@ -53,6 +59,12 @@ impl Path {
 
 	pub fn police(&self) -> bool {
 		self.r#type >= Self::PCOP_DEADEND && self.r#type <= Self::GPCOP_WAYPOINT
+	}
+
+	/// FUN_00464cf0: it starts as the player comes into its first chunk (never 0), once a
+	/// lap (ran: the last lap it did), in the lap it is for.
+	pub fn starts(&self, chunk: i32, lap: i32, ran: i32) -> bool {
+		self.start != 0 && self.start == chunk && (self.lap == 0 || self.lap == lap) && ran != lap
 	}
 
 	/// Where along it at f (0..1), and the heading there (radians, like a car's yaw).
@@ -95,8 +107,9 @@ pub fn load_paths(dir: &str, stage_file: &str) -> Vec<Path> {
 			start: i32_at(p),
 			end: i32_at(p + 4),
 			r#type: i32_at(p + 8),
-			flags: i32_at(p + 12),
+			lap: i32_at(p + 12),
 			time: f32::max(0.1, i32_at(p + 16) as f32 / 1000.0),
+			speed: i32_at(p + 16) as f32,
 			points: Vec::new(),
 		};
 		let n = i32_at(p + 20);
@@ -152,6 +165,20 @@ mod tests {
 		let (p, yaw) = path.at(1.0);
 		assert_eq!(p, [10.0, 0.0, 10.0]);
 		assert!((yaw - std::f32::consts::FRAC_PI_2).abs() < 0.2);
+	}
+
+	#[test]
+	fn starts_once_a_lap() {
+		let mut p = Path { start: 5, ..Default::default() };
+		assert!(p.starts(5, 1, 0));
+		assert!(!p.starts(6, 1, 0));
+		assert!(!p.starts(5, 1, 1));
+		assert!(p.starts(5, 2, 1));
+		p.lap = 2;
+		assert!(!p.starts(5, 1, 0));
+		assert!(p.starts(5, 2, 0));
+		p.start = 0;
+		assert!(!p.starts(0, 2, 0));
 	}
 
 	#[test]

@@ -67,7 +67,7 @@ impl<'a> Renderer<'a> {
 		self.draw_mesh_inner(m, tex, tint, true);
 	}
 
-	/// Like draw_mesh, but without the colour-key alpha test: for the HUD's blended
+	/// Like draw_mesh, but only leaving out what is quite clear: for the HUD's blended
 	/// elements, whose vertex alpha is often exactly 0.5 (portraits, glass) and would
 	/// fail a `GREATER 0.5` test.
 	pub fn draw_mesh_blended(&self, m: &Mesh, tex: u32, tint: Option<&[f32; 4]>) {
@@ -80,7 +80,8 @@ impl<'a> Renderer<'a> {
 		}
 		self.bind(tex);
 		if !alpha_test {
-			glDisable(GL_ALPHA_TEST);
+			// Keeps the clear texels out of the depth buffer.
+			glAlphaFunc(GL_GREATER, 0.0);
 		}
 		glEnableClientState(GL_VERTEX_ARRAY);
 		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -396,12 +397,17 @@ pub fn gl_perspective(fov_y: f32, aspect: f32, znear: f32, zfar: f32) {
 /// The view from eye towards target, in the game's left-handed coordinates (y up): the
 /// world is mirrored in z for OpenGL.
 pub fn gl_look_at(eye: &[f32; 3], target: &[f32; 3]) {
+	gl_look_at_up(eye, target, &[0.0, 1.0, 0.0]);
+}
+
+/// With the picture's up, for a camera that leans with its car.
+pub fn gl_look_at_up(eye: &[f32; 3], target: &[f32; 3], up: &[f32; 3]) {
 	let mut f = [target[0] - eye[0], target[1] - eye[1], -(target[2] - eye[2])];
 	let mut n = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
 	for x in f.iter_mut() {
 		*x /= if n > 0.0 { n } else { 1.0 };
 	}
-	let up = [0.0f32, 1.0, 0.0];
+	let up = [up[0], up[1], -up[2]];
 	let mut s = [f[1] * up[2] - f[2] * up[1], f[2] * up[0] - f[0] * up[2], f[0] * up[1] - f[1] * up[0]];
 	n = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
 	for x in s.iter_mut() {

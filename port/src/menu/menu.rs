@@ -10,18 +10,19 @@ use crate::gfx::png::png_write_rgba;
 use crate::menu::agent::{AgentCharacter, AgentPlayer};
 use crate::menu::canvas::{Canvas, TrueType};
 use crate::menu::delphi::DelphiProgram;
-use crate::menu::dfm::{DfmValue, load_form};
+use crate::menu::dfm::{DfmObject, DfmValue, load_form};
 use crate::menu::film::{CinepakFilm, play_mpeg};
-use crate::menu::forms::{Control, Extra, Form, MenuResources};
+use crate::menu::forms::{Control, Extra, Form, FormSound, MenuResources};
 use crate::menu::savegame::{CharResult, Players, SaveGame};
 use crate::menu::winhelp::WinHelp;
 use crate::platform::sys::{
-	KEY_DOWN, KEY_ENTER, KEY_ESCAPE, KEY_NONE, KEY_UP, SysInput, keyispressed, sys_open_url, sys_poll, sys_present,
-	sys_quit_requested, sys_scripted, sys_set_screenshot, sys_sleep, sys_text_input, sys_ticks,
+	KEY_DOWN, KEY_END, KEY_ESCAPE, KEY_HOME, KEY_LEFT, KEY_NONE, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_RIGHT, KEY_UP,
+	SysInput, keyispressed, sys_open_url, sys_poll, sys_present, sys_quit_requested, sys_scripted, sys_set_screenshot,
+	sys_sleep, sys_text_input, sys_ticks,
 };
 use crate::race::race::{RaceOptions, RaceResult, race_main};
 use crate::res::archive::{NamedArchive, find_file_ci, latin1_bytes, read_file_ci};
-use crate::res::image::{Image, rgb};
+use crate::res::image::{Image, decode_bmp, rgb};
 use crate::xvga::inifile::{IniFile, atoi, split_fields};
 
 /// The graphics TData.ReadDefGraphics gives the shared button definitions.
@@ -229,10 +230,10 @@ impl Default for StaticCharacter {
 			win: String::new(),
 			locked: String::new(),
 			car: 0,
-			accel: 3,
-			speed: 3,
-			handling: 3,
-			brakes: 3,
+			accel: 0,
+			speed: 0,
+			handling: 0,
+			brakes: 0,
 		}
 	}
 }
@@ -289,9 +290,8 @@ impl Static {
 			for k in 0..3.min(q.len()) {
 				t.qualify_position[k] = q[k];
 			}
-			for c in int_list(&ini.get(&sec, "CHASETIME")) {
-				t.chase = t.chase || c > 0;
-			}
+			// FUN_00461c84: only the first difficulty's time counts.
+			t.chase = int_list(&ini.get(&sec, "CHASETIME")).first().is_some_and(|&c| c > 0);
 			self.tracks.insert(i, t);
 		}
 		for i in 0..ini.get_int("GENERAL", "CHARCOUNT", 9) {
@@ -301,11 +301,11 @@ impl Static {
 				story: ini.get(&sec, "story"),
 				win: ini.get(&sec, "winracetext"),
 				locked: ini.get(&sec, "lockedtext"),
-				car: ini.get_int(&sec, "indexingame", i),
-				accel: ini.get_int(&sec, "accell", 3),
-				speed: ini.get_int(&sec, "speed", 3),
-				handling: ini.get_int(&sec, "handling", 3),
-				brakes: ini.get_int(&sec, "brakes", 3),
+				car: ini.get_int(&sec, "indexingame", 0),
+				accel: ini.get_int(&sec, "accell", 0),
+				speed: ini.get_int(&sec, "speed", 0),
+				handling: ini.get_int(&sec, "handling", 0),
+				brakes: ini.get_int(&sec, "brakes", 0),
 			};
 			self.chars.insert(i, c);
 		}
@@ -346,6 +346,25 @@ impl Static {
 	}
 }
 
+/// A volume slider's 0..100 as the gain the menu plays at: FUN_00480fcc gives DirectSound
+/// 10^x hundredths of a dB of attenuation (100..4000), x going from 2 at 100 to log10(4000)
+/// at 0, truncated. 0 is off.
+fn menu_gain(v: i32) -> f32 {
+	if v <= 0 {
+		return 0.0;
+	}
+	let x = 2.0 + f64::from(100 - v) / 100.0 * (4000f64.log10() - 2.0);
+	let attenuation = (10f64.powf(x) as i32).clamp(100, 4000);
+	10f64.powf(f64::from(-attenuation) / 2000.0) as f32
+}
+
+/// The same slider as the race's Raser.ini volume (FUN_00480f04), here 0..1:
+/// 100 - trunc(10^((100 - v) / 50)) percent, 1..100.
+fn race_volume(v: i32) -> f32 {
+	let p = 100 - 10f64.powf(f64::from(100 - v) / 50.0) as i32;
+	p.clamp(1, 100) as f32 / 100.0
+}
+
 /// The menu's voices and sounds (MenuRcs WAVs; TData's PlaySample: "<prefix><nn>_<k>.wav" or "<prefix><nn>.wav",
 /// one of the variants that exist, picked at random).
 struct MenuSound {
@@ -359,11 +378,26 @@ struct MenuSound {
 	/// the last one said, in seconds
 	length: f32,
 	rnd: u32,
+	/// TData's wavBtnDown and wavRadioBtn, TfrmOptions' wavIrritatingAsHell
+	button: Option<Arc<Sample>>,
+	radio: Option<Arc<Sample>>,
+	irritating: Option<Arc<Sample>>,
 }
 
 impl Default for MenuSound {
 	fn default() -> Self {
-		Self { rcs: None, dir: String::new(), voice: 0, voices: 1.0, effects: 1.0, length: 0.0, rnd: 1 }
+		Self {
+			rcs: None,
+			dir: String::new(),
+			voice: 0,
+			voices: 1.0,
+			effects: 1.0,
+			length: 0.0,
+			rnd: 1,
+			button: None,
+			radio: None,
+			irritating: None,
+		}
 	}
 }
 
@@ -390,14 +424,20 @@ impl MenuSound {
 
 	/// A sound over whatever is being said (TData's PlaySound, e.g. PEEP).
 	fn effect(&mut self, file: &str) {
-		let v = self.effects;
-		self.effect_at(file, v);
+		if let Some(bytes) = self.rcs.as_ref().and_then(|r| r.read(file)) {
+			self.wave(&decode_wav(&bytes));
+		}
 	}
 
-	fn effect_at(&mut self, file: &str, volume: f32) {
-		if let Some(bytes) = self.rcs.as_ref().and_then(|r| r.read(file)) {
-			Mixer::get().play(decode_wav(&bytes), volume, false, 1.0, 0.0);
-		}
+	/// A form's own sound at the effects volume (FUN_00480780).
+	fn wave(&self, s: &Option<Arc<Sample>>) {
+		Mixer::get().play(s.clone(), self.effects, false, 1.0, 0.0);
+	}
+
+	/// StopCurrentSound: whatever is being said.
+	fn stop(&mut self) {
+		Mixer::get().stop(self.voice);
+		self.voice = 0;
 	}
 
 	fn say(&mut self, prefix: &str, n: i32) -> bool {
@@ -422,6 +462,120 @@ impl MenuSound {
 	}
 }
 
+/// A TDaviWave's sound, kept in its form (WavFileData).
+fn form_wave(form: &mut DfmObject, name: &str) -> Option<Arc<Sample>> {
+	let bytes = latin1_bytes(&form.find(name)?.prop("WavFileData")?.s);
+	let at = bytes.windows(4).position(|w| w == b"RIFF")?;
+	decode_wav(&bytes[at..])
+}
+
+/// TData's flags after a race (Data+0xd0).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct RaceFlags {
+	/// 1: a chase
+	chase: bool,
+	/// 2: qualified, or escaped the police
+	qualified: bool,
+	/// 4: ... in the Tour's last track
+	last: bool,
+	/// 8: the first place
+	first: bool,
+}
+
+/// What a Tour race brings (TfrmMain.FillRaceResultsTour): the character's next track
+/// opens when the furthest one is won or qualified, and after any chase escaped
+/// (CheckChaseQualify), also one driven again.
+fn fill_tour(
+	next: &mut i32,
+	track: i32,
+	count: i32,
+	chase: bool,
+	finished: bool,
+	position: i32,
+	qualify: i32,
+) -> RaceFlags {
+	let mut f = RaceFlags { chase, ..Default::default() };
+	if !finished {
+		return f;
+	}
+	let mut open = false;
+	if chase {
+		f.qualified = true;
+		f.last = track == count - 1;
+		open = true;
+	} else if position <= 1 {
+		f.first = true;
+		open = *next == track;
+	} else if position - 1 <= qualify {
+		f.qualified = true;
+		open = *next == track;
+	}
+	if open && *next < count {
+		*next += 1;
+	}
+	f
+}
+
+/// The screen after a Tour race (TfrmMain.FlowTour). lost: Out_Of_Time or Total_Loss.
+fn flow_tour(f: RaceFlags, finished: bool, lost: bool) -> Screen {
+	match (finished, f.chase) {
+		(false, false) => Screen::Track,
+		(false, true) => {
+			if lost {
+				Screen::LoseChase
+			} else {
+				Screen::Track
+			}
+		}
+		(true, false) => Screen::Results,
+		(true, true) => {
+			if !f.qualified {
+				Screen::LoseChase
+			} else if f.last {
+				Screen::WinFinal
+			} else {
+				Screen::WinChase
+			}
+		}
+	}
+}
+
+/// TfrmResults.FlowToNext (0x4a0a20)
+fn after_results(f: RaceFlags, quick: bool) -> Screen {
+	if quick {
+		Screen::Quick
+	} else if f.first {
+		Screen::Win
+	} else if f.qualified {
+		Screen::Qualify
+	} else {
+		Screen::Lose
+	}
+}
+
+/// The best of the race's laps when it beats the record (TGameMenuScreen.CheckIfBestLap);
+/// a track without a record (0) can't get one.
+fn new_record(laps: &[f32], record: i32) -> Option<i32> {
+	let best = laps.iter().map(|lap| (lap * 1000.0 + 0.5) as i32).min()?;
+	(best > 0 && best < record).then_some(best)
+}
+
+/// The Windows key code of a SysInput key.
+fn vk_of(key: i32) -> i32 {
+	match key {
+		KEY_LEFT => 37,
+		KEY_UP => 38,
+		KEY_RIGHT => 39,
+		KEY_DOWN => 40,
+		KEY_PAGE_UP => 33,
+		KEY_PAGE_DOWN => 34,
+		KEY_END => 35,
+		KEY_HOME => 36,
+		k if (b'a' as i32..=b'z' as i32).contains(&k) => k - 32,
+		k => k,
+	}
+}
+
 thread_local! {
 	static SHOT_CANVAS: RefCell<Option<Rc<RefCell<Canvas>>>> = const { RefCell::new(None) };
 }
@@ -436,7 +590,7 @@ fn save_shot(path: &str) {
 	});
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
 	Main,
 	Difficulty,
@@ -546,11 +700,14 @@ enum Act {
 	Controls,
 	StartInfoOk(F),
 	RaceWithInfo(Screen),
+	StartInfoCancel,
 	AskClose,
 	CloseDlgOk,
 	OpenDisplay,
 	DisplayOk,
 	DisplayCancel,
+	DisplayDriver,
+	DisplayHelp,
 	DisplayToggle(String),
 	HighScoreOk,
 	InternetOk,
@@ -603,6 +760,11 @@ const TOPIC_W: i32 = 600;
 const TOPIC_H: i32 = 440;
 const TOPIC_X: i32 = (800 - TOPIC_W) / 2;
 const TOPIC_Y: i32 = (600 - TOPIC_H) / 2;
+
+/// Whether a resolution is one of the 3D ones (FUN_00487514).
+fn mode_3d(r: i32) -> bool {
+	r >= 3 && r != 5
+}
 
 /// Control type: 0 keyboard, 1 joystick, 2 joypad, 3 wheel.
 const CONTROL_RADIO: [&str; 4] = ["optKeyboard", "optJoystick", "optJoyPad", "optWheel"];
@@ -729,19 +891,24 @@ struct Menu {
 	char_ix: usize,
 	cycle: i32,
 	next_cycle: u32,
+	/// timCycler runs
+	cycling: bool,
 	last: RaceResult,
+	/// the last race run was the Tour's (MenuIni's previous state 2), and its flags
+	raced_tour: bool,
+	flags: RaceFlags,
+	/// the difficulty chosen on TfrmDifficulty, the player's only from Next on
+	diff_choice: i32,
+	/// the screen after the high score dialog
+	flow_next: Option<Screen>,
 	tour_char: usize,
+	/// when imgCar was last clicked
+	egg_click: u32,
 	tour_ix: usize,
 	char_leave: f32,
 	track_voice_in: f32,
-	/// the last race was won or qualified (TData flag 2)
-	just_qualified: bool,
 	tuneup: usize,
 	intro_leave: f32,
-	/// the race just won finished the Tour
-	tour_done: bool,
-	/// a finished Tour race's outcome screen, shown after the Results screen
-	pending_outcome: Option<Screen>,
 	later: Later,
 	final_sample: i32,
 	final_next: f32,
@@ -764,12 +931,18 @@ struct Menu {
 	slider_none: i32,
 	key_names: Vec<(i32, String)>,
 	key_edit: [i32; 7],
+	/// a key left unchosen: its button stays empty
+	key_blank: [bool; 7],
+	/// the key that clicked the button is still down
+	key_held: bool,
 	capturing: i32,
 	start_race: Option<Screen>,
 	record_track: i32,
 	hunny: Rc<AgentCharacter>,
 	agent: AgentPlayer,
+	has_agent: bool,
 	helpfile: WinHelp,
+	has_help: bool,
 	balloon: Balloon,
 	topic: HelpTopic,
 }
@@ -826,9 +999,47 @@ impl Menu {
 		self.drain();
 	}
 
+	/// TfrmCharacter.imgCarClick (0x49b1b4), on a double click on the strip imgCar: for a
+	/// player whose name starts with "f", the picture becomes TData's gdfBtnMS one (a
+	/// DisabledLink kept in the form; no file has it).
+	fn easter_egg(&mut self, inp: &SysInput) {
+		let Some(c) = self.character.get("imgCar") else {
+			return;
+		};
+		let inside = inp.mouse_x >= c.x && inp.mouse_x < c.x + c.w && inp.mouse_y >= c.y && inp.mouse_y < c.y + c.h;
+		if !inp.mouse_pressed || !inside {
+			return;
+		}
+		let now = sys_ticks();
+		// Windows' default double click time.
+		let double = self.egg_click != 0 && now.wrapping_sub(self.egg_click) <= 500;
+		self.egg_click = if double { 0 } else { now };
+		if double && self.save.name.starts_with('f') {
+			let img = self.res.prog.as_ref().and_then(|p| load_form(p, "TData")).and_then(|mut data| {
+				let bytes = latin1_bytes(&data.find("gdfBtnMS")?.prop("DisabledLink.TDIB")?.s);
+				let at = bytes.windows(2).position(|w| w == b"BM")?;
+				let mut img = decode_bmp(&bytes[at..])?;
+				img.pixels.iter_mut().for_each(|p| *p |= 0xff00_0000);
+				Some(Rc::new(img))
+			});
+			if let Some(c) = self.character.get("imgItem") {
+				c.picture = img;
+			}
+		}
+	}
+
 	fn input(&mut self, f: F, inp: &SysInput) {
 		self.form(f).input(inp);
+		self.paint();
 		self.drain();
+	}
+
+	fn key(&mut self, f: F, key: i32) {
+		if key != KEY_NONE {
+			self.form(f).key(key);
+			self.paint();
+			self.drain();
+		}
 	}
 
 	fn load(&mut self, f: F, klass: &str, extra: &[(&str, &str)]) -> bool {
@@ -847,13 +1058,100 @@ impl Menu {
 	}
 
 	fn open_dialog(&mut self, d: F, typing: bool) {
+		self.top_form().set_active(false);
 		self.dialogs.push(Shown { form: d, typing });
+		self.form(d).shown();
 		sys_text_input(typing);
 	}
 
 	fn close_dialog(&mut self) {
 		self.dialogs.pop();
+		self.top_form().set_active(true);
 		sys_text_input(self.dialogs.last().is_some_and(|s| s.typing));
+	}
+
+	/// The form with the focus: the last dialog, else the screen.
+	fn top_form(&mut self) -> &mut Form {
+		let f = self.dialogs.last().map_or_else(|| self.screen_form(), |s| s.form);
+		self.form(f)
+	}
+
+	/// ShowScreen and the forms' FormShow. A screen's own things start afresh, as the
+	/// original makes the form again each time: its timers and the voice stop
+	/// (TGameMenuScreen.FormShow).
+	fn show(&mut self, s: Screen) {
+		self.screen = s;
+		if matches!(s, Screen::Race | Screen::TourRace | Screen::Quit) {
+			return;
+		}
+		self.voice.stop();
+		self.char_leave = -1.0;
+		self.track_voice_in = -1.0;
+		self.intro_leave = -1.0;
+		self.later.r#in = -1.0;
+		self.cycling = false;
+		match s {
+			Screen::Main => self.show_mode(),
+			Screen::Difficulty => {
+				self.diff_choice = self.difficulty;
+				self.show_difficulty();
+			}
+			Screen::Quick => {
+				self.cycle = 0;
+				self.show_track();
+				self.show_char();
+			}
+			Screen::Character => {
+				self.char_chosen = true;
+				self.show_character();
+			}
+			Screen::CurrentChar => self.show_current(),
+			Screen::Track => {
+				self.choose_tour_track();
+				self.show_tour_track();
+			}
+			// TfrmGarage.FormShow: the first tune-up; then FUN_00499538, D.T. Harry's comment
+			// on the Tour race just run.
+			Screen::Garage => {
+				self.tuneup = 0;
+				self.show_garage();
+				if self.raced_tour {
+					self.voice.say(if self.flags.qualified { "CGR" } else { "CBR" }, 7);
+				}
+			}
+			Screen::TrackIntro => {
+				self.intro_leave = 3.5;
+				self.voice.play("nexttr.wav");
+			}
+			Screen::Results => self.show_results(),
+			Screen::Win | Screen::Qualify | Screen::Lose | Screen::WinChase | Screen::LoseChase => self.show_outcome(s),
+			Screen::WinFinal => self.setup_win_final(),
+			_ => {}
+		}
+		let f = self.screen_form();
+		self.form(f).shown();
+	}
+
+	/// The buttons as they are painted now, and the sounds of those that went down.
+	fn paint(&mut self) {
+		let mut on: Vec<F> = vec![self.screen_form()];
+		on.extend(self.dialogs.iter().map(|s| s.form));
+		let mut heard = Vec::new();
+		for f in on {
+			let form = self.form(f);
+			form.paint_states();
+			for s in form.sounds.drain(..) {
+				if !heard.contains(&s) {
+					heard.push(s);
+				}
+			}
+		}
+		for s in heard {
+			self.voice.wave(match s {
+				FormSound::Radio => &self.voice.radio,
+				_ => &self.voice.button,
+			});
+		}
 	}
 
 	fn show_mode(&mut self) {
@@ -910,7 +1208,7 @@ impl Menu {
 				self.menu_music = decode_wav(&bytes);
 			}
 		}
-		let v = if self.save.flags[SaveGame::MUSIC_ON] != 0 { self.save.music_volume as f32 / 100.0 } else { 0.0 };
+		let v = if self.save.flags[SaveGame::MUSIC_ON] != 0 { menu_gain(self.save.music_volume) } else { 0.0 };
 		if self.music_voice != 0 && Mixer::get().playing(self.music_voice) {
 			Mixer::get().set(self.music_voice, v, 1.0, 0.0);
 		} else if self.menu_music.is_some() && v > 0.0 {
@@ -926,9 +1224,8 @@ impl Menu {
 	}
 
 	fn apply_volumes(&mut self) {
-		self.voice.voices = self.save.voices_volume as f32 / 100.0;
-		self.voice.effects =
-			if self.save.flags[SaveGame::FX_ON] != 0 { self.save.fx_volume as f32 / 100.0 } else { 0.0 };
+		self.voice.voices = menu_gain(self.save.voices_volume);
+		self.voice.effects = menu_gain(self.save.fx_volume);
 		if self.music_on {
 			self.start_music();
 		}
@@ -950,20 +1247,30 @@ impl Menu {
 		// Quick Race: no money, a full tank (WriteToInis).
 		ro.money = 0;
 		ro.turbo = 100.0;
-		ro.music_volume = if save.flags[SaveGame::MUSIC_ON] != 0 { save.music_volume as f32 / 100.0 } else { 0.0 };
-		ro.sfx_volume = if save.flags[SaveGame::FX_ON] != 0 { save.fx_volume as f32 / 100.0 } else { 0.0 };
+		ro.music_volume = if save.flags[SaveGame::MUSIC_ON] != 0 { race_volume(save.music_volume) } else { 0.0 };
+		ro.sfx_volume = if save.flags[SaveGame::FX_ON] != 0 { race_volume(save.fx_volume) } else { 0.0 };
+		ro.police_volume = if save.flags[SaveGame::VOICES_ON] != 0 { race_volume(save.voices_volume) } else { 0.0 };
+		ro.last_tune = self.port_ini.get_int("MUSIC", "LAST", -1);
+	}
+
+	/// The next race plays the next tune (Raser.ini [MUSIC] LAST, here in the user's folder).
+	fn keep_tune(&mut self, tune: Option<i32>) {
+		if let Some(t) = tune {
+			self.port_ini.set_int("MUSIC", "LAST", t);
+			self.port_ini.save(&self.port_ini_path);
+		}
 	}
 
 	fn show_difficulty(&mut self) {
 		self.diff.background = self.res.image(if self.quick { "quickdif.bmp" } else { "difficul.bmp" });
 		const OPTS: [&str; 3] = ["optEasy", "optMedium", "optHard"];
 		for k in 0..3 {
-			let on = k as i32 == self.difficulty;
+			let on = k as i32 == self.diff_choice;
 			if let Some(c) = self.diff.get(OPTS[k]) {
 				c.checked = on;
 			}
 		}
-		self.set_graphic(F::Diff, "imgItem", &numbered("diffic", self.difficulty, ".tga"));
+		self.set_graphic(F::Diff, "imgItem", &numbered("diffic", self.diff_choice, ".tga"));
 		self.set_graphic(F::Diff, "imgItemName", if self.quick { "headquic.tga" } else { "headtour.tga" });
 	}
 
@@ -1012,12 +1319,15 @@ impl Menu {
 		// TfrmQuickRace.timCycler: the first picture change is two seconds after the
 		// screen is shown (not immediately because the timer started at tick zero).
 		self.next_cycle = sys_ticks().wrapping_add(2000);
+		self.cycling = true;
 		if self.info.quick_tracks.is_empty() {
 			return;
 		}
 		let n = self.info.quick_tracks.len();
 		let t = self.info.quick_tracks[self.track_ix % n];
-		self.save.track_to_drive = t;
+		if self.screen == Screen::Quick {
+			self.save.track_to_drive = t;
+		}
 		let tr = self.info.track(t).clone();
 		self.set_graphic(F::Qr, "imgTrackName", &numbered("trname", t, ".tga"));
 		if let Some(c) = self.qr.get("lblType") {
@@ -1063,6 +1373,8 @@ impl Menu {
 	fn show_results(&mut self) {
 		self.results.background = self.res.image(if self.quick { "quickres.bmp" } else { "results.bmp" });
 		self.voice.play("aud2.wav");
+		// The rows of an earlier results screen go.
+		self.results.controls.retain(|c| !c.name.starts_with("row"));
 		self.results.extras.clear();
 		let pt = self.results.get("lblTopImage").cloned();
 		let p2 = self.results.get("lbl2ndImage").cloned();
@@ -1086,7 +1398,7 @@ impl Menu {
 			let img = self.res.image(&numbered("res_ch", self.static_char_of_car(e.car), ".tga"));
 			self.results.extras.push(Extra { img, x: top.x, y: top.y + step * k as i32 });
 			let t = ((if k == 0 { e.time } else { e.time - self.last.order[0].time }) * 100.0 + 0.5) as i32;
-			let buf = format!("{}{}:{:02}:{:02}", if k != 0 { "+" } else { "" }, t / 6000, t / 100 % 60, t % 100);
+			let buf = (if k != 0 { "+" } else { "" }).to_string() + &self.format_ms(t * 10);
 			let mut lbl = time.clone();
 			lbl.name = format!("row{k}");
 			lbl.caption = buf;
@@ -1151,15 +1463,18 @@ impl Menu {
 	}
 
 	/// TfrmTrack.FormShow: the character's next undriven track; once the Tour is done, the
-	/// track chosen last. Testing: A2_TOUR_START=<n> puts the character on the n-th track.
+	/// track chosen last.
 	fn choose_tour_track(&mut self) {
-		let n = self.info.tour_tracks.len();
-		if let Ok(v) = std::env::var("A2_TOUR_START") {
-			self.cr().next_track = clamp(atoi(&v), 0, n as i32 - 1);
-		}
+		let n = self.info.tour_tracks.len() as i32;
 		let next = self.cr().next_track;
-		self.tour_ix =
-			if (next as usize) < n { next as usize } else { clamp(self.save.tour_track, 0, n as i32 - 1) as usize };
+		self.tour_ix = clamp(if next < n { next } else { self.save.tour_track }, 0, (n - 1).max(0)) as usize;
+	}
+
+	/// Testing: A2_TOUR_START=<n> puts the character on the n-th track.
+	fn test_tour_start(&mut self) {
+		if let Ok(v) = std::env::var("A2_TOUR_START") {
+			self.cr().next_track = clamp(atoi(&v), 0, self.info.tour_tracks.len() as i32 - 1);
+		}
 	}
 
 	/// The character so far (TfrmCurrentChar): portrait, name, money and the Tour's tracks
@@ -1181,8 +1496,7 @@ impl Menu {
 				self.currentf.extras.push(Extra { img, x: d0.0 + k * (d1.0 - d0.0), y: d0.1 });
 			}
 		}
-		let _ = self.voice.say("aud", 3) || self.voice.play("aud3.wav");
-		self.screen = Screen::CurrentChar;
+		self.voice.play("aud3.wav");
 	}
 
 	/// The next track (TfrmTrack): its name, preview pictures and story, with Miss
@@ -1190,8 +1504,10 @@ impl Menu {
 	fn show_tour_track(&mut self) {
 		// TfrmTrack.timCycler: every two seconds, starting two seconds after it shows.
 		self.next_cycle = sys_ticks().wrapping_add(2000);
+		self.cycling = true;
+		self.cycle = 0;
 		let t = self.tour_tr();
-		self.save.track_to_drive = t;
+		self.save.tour_track = self.tour_ix as i32;
 		let tr = self.info.track(t).clone();
 		self.set_graphic(F::Track, "imgTrackName", &numbered("trname", t, ".tga"));
 		self.set_graphic(F::Track, "imgTrack1", &(numbered("ttc", t, "") + &numbered("_", self.cycle, ".tga")));
@@ -1205,7 +1521,9 @@ impl Menu {
 		if let Some(c) = self.trackf.get("imgShadow") {
 			c.visible = tr.chase;
 		}
-		self.track_voice_in = 1.5;
+		if self.track_voice_in <= 0.0 {
+			self.track_voice_in = 1.5;
+		}
 		if let Some(c) = self.trackf.get("imgTrack2") {
 			c.visible = false;
 		}
@@ -1245,7 +1563,7 @@ impl Menu {
 		}
 		// Earlier tracks can be driven again, later ones not yet (FUN_00499f80):
 		// the buttons disable rather than vanish.
-		let last = driven.min(self.info.tour_tracks.len().wrapping_sub(1));
+		let last = driven.min(self.info.tour_tracks.len().saturating_sub(1));
 		let tour_ix = self.tour_ix;
 		if let Some(c) = self.trackf.get("btnPrevTrack") {
 			c.enabled = tour_ix > 0;
@@ -1342,19 +1660,6 @@ impl Menu {
 		self.later = Later { prefix: prefix.to_string(), n, on, r#in: 4.5 };
 	}
 
-	fn advance(&mut self) {
-		let next = self.cr().next_track as usize;
-		self.tour_ix = next.min(self.info.tour_tracks.len().wrapping_sub(1));
-		if self.tour_done {
-			self.tour_done = false;
-			self.setup_win_final();
-		} else {
-			self.intro_leave = 3.5;
-			self.voice.play("nexttr.wav");
-			self.screen = Screen::TrackIntro;
-		}
-	}
-
 	/// The Tour won: WinFinal with the winner's film or picture.
 	fn setup_win_final(&mut self) {
 		let ch = self.tour_ch();
@@ -1386,102 +1691,99 @@ impl Menu {
 		// (CCW08_<character>), then CCW08_05, each 1.5 s after the last ended.
 		self.final_sample = 0;
 		self.final_next = 0.0;
-		self.screen = Screen::WinFinal;
 	}
 
-	fn tour_outcome(&mut self, r: &RaceResult) {
+	/// TfrmMain.FillRaceResultsTour: what the race brings the character; the screen after it.
+	fn tour_result(&mut self, r: &RaceResult) -> Screen {
 		let t = self.tour_tr();
-		let ch = self.tour_ch();
 		let tr = self.info.track(t).clone();
-		let place = r.position.max(1);
-		let qualify_position = tr.qualify_position[clamp(self.difficulty, 0, 2) as usize];
-		// FillRaceResultsTour: a won or qualified race opens the next track (first
-		// place also pays FirstPlaceBonus); the last one ends the Tour.
-		let through = if tr.chase { r.finished } else { r.finished && place - 1 <= qualify_position };
-		self.just_qualified = through;
+		let qualify = tr.qualify_position[clamp(self.difficulty, 0, 2) as usize];
+		let (ix, n) = (self.tour_ix as i32, self.info.tour_tracks.len() as i32);
 		// The tune-ups last one race; the money and turbo oil left come back with a
 		// finished race (TGameIni: [PLAYER] MONEY, TURBO_AMOUNT).
 		if r.finished {
 			let cr = self.cr();
-			cr.upgrades[..4].fill(0);
-			cr.money = r.money;
-			cr.turbo = r.turbo as i32;
+			cr.upgrades.fill(0);
+			cr.money = r.money.max(0);
+			cr.turbo = clamp(r.turbo as i32, 0, 100);
 		}
-		if through && self.cr().next_track as usize == self.tour_ix {
-			self.cr().next_track += 1;
-			self.tour_done = self.cr().next_track as usize >= self.info.tour_tracks.len();
-			self.unlock_due = self.unlock_due || (self.tour_done && tr.chase);
-		}
-		let mut bonus = 0;
-		if r.finished && place == 1 && !tr.chase {
-			bonus = self.static_ini.get_int("GAMEVALUES", "FirstPlaceBonus", 2500);
+		self.flags = fill_tour(&mut self.cr().next_track, ix, n, tr.chase, r.finished, r.position, qualify);
+		if self.flags.first {
+			let bonus = self.static_ini.get_int("GAMEVALUES", "FirstPlaceBonus", 2500);
 			self.cr().money += bonus;
 		}
-		self.save.tour_track = self.tour_ix as i32;
+		self.unlock_due = self.unlock_due || (self.flags.last && self.save.unlock_popup_shown == 0);
+		self.save.tour_track = ix;
 		self.store_player();
-		if tr.chase {
-			// The last Tour race won: straight to WinFinal, no WinChase first.
-			if r.finished && self.tour_done {
-				self.tour_done = false;
-				self.setup_win_final();
-				return;
+		self.last = r.clone();
+		// spel.dat writes only finished, out_of_time and total_loss (0x44b1fc..0x44b2e7),
+		// and FlowTour (0x4a59cc) shows LoseChase for the last two.
+		flow_tour(self.flags, r.finished, r.time_up || r.total_loss)
+	}
+
+	/// The outcome screens' FormShow: the track's texts, the character's own words (the
+	/// winner's when qualified) or the police's, then after timSample's 4.5 s the host's.
+	fn show_outcome(&mut self, s: Screen) {
+		let t = self.save.track_to_drive;
+		let ch = self.tour_ch();
+		let tr = self.info.track(t).clone();
+		let f = self.screen_form();
+		self.set_graphic(f, "imgTrackName", &numbered("trname", t, ".tga"));
+		let text = match s {
+			Screen::Win | Screen::WinChase => &tr.win,
+			Screen::Qualify => &tr.qualify,
+			_ => &tr.lose,
+		};
+		caption(self.form(f), "lblTextBlock", text);
+		match s {
+			Screen::WinChase => {
+				self.set_graphic(f, "imgItem", "copangry.tga");
+				self.voice.say("CDW05_", t);
 			}
-			let f = if r.finished { F::WinChase } else { F::LoseChase };
-			self.set_graphic(f, "imgTrackName", &numbered("trname", t, ".tga"));
-			self.set_graphic(f, "imgItem", if r.finished { "copangry.tga" } else { "cophappy.tga" });
-			caption(self.form(f), "lblTextBlock", if r.finished { &tr.win } else { &tr.lose });
-			self.voice.say(if r.finished { "CDW05_" } else { "CDL05_" }, t);
-			self.screen = if r.finished { Screen::WinChase } else { Screen::LoseChase };
-			return;
-		}
-		let winner = if r.order.is_empty() { ch } else { r.order[0].car };
-		let outcome;
-		if r.finished && place == 1 {
-			self.set_graphic(F::Win, "imgTrackName", &numbered("trname", t, ".tga"));
-			self.set_graphic(F::Win, "imgItem", &numbered("win_ch", ch, ".tga"));
-			caption(&mut self.win, "lblTextBlock", &tr.win);
-			if let Some(c) = self.win.get("lblBonus") {
+			Screen::LoseChase => {
+				self.set_graphic(f, "imgItem", "cophappy.tga");
+				self.voice.say("CDL05_", t);
+			}
+			Screen::Win => {
+				self.set_graphic(f, "imgItem", &numbered("win_ch", ch, ".tga"));
+				let bonus = self.static_ini.get_int("GAMEVALUES", "FirstPlaceBonus", 2500);
 				let fmt = self.menu_ini.get_or("MENUSTRINGS", "10", "Winnaarsbonus :  %d Euro");
-				c.caption = format_ints(&fmt, &[bonus]);
-				c.visible = true;
+				if let Some(c) = self.win.get("lblBonus") {
+					c.caption = format_ints(&fmt, &[bonus]);
+					c.visible = true;
+				}
+				self.voice.say("CDW", ch);
+				self.say_later("CDW07_", t, s);
 			}
-			self.voice.say("CDW", ch);
-			self.say_later("CDW07_", t, Screen::Win);
-			outcome = Screen::Win;
-		} else if r.finished && place - 1 <= qualify_position {
-			self.set_graphic(F::Qualify, "imgTrackName", &numbered("trname", t, ".tga"));
-			let winner_static = self.static_char_of_car(winner);
-			self.set_graphic(F::Qualify, "imgItem", &numbered("win_ch", winner_static, ".tga"));
-			self.set_graphic(F::Qualify, "imgWinnerName", &numbered("chara_", winner_static, ".tga"));
-			caption(&mut self.qualify, "lblTextBlock", &tr.qualify);
-			self.voice.say("CDW", winner);
-			self.say_later("CDQ07_", t, Screen::Qualify);
-			outcome = Screen::Qualify;
-		} else {
-			self.set_graphic(F::Lose, "imgTrackName", &numbered("trname", t, ".tga"));
-			self.set_graphic(F::Lose, "imgItem", &numbered("los_ch", ch, ".tga"));
-			caption(&mut self.lose, "lblTextBlock", &tr.lose);
-			self.voice.say("CDL", ch);
-			self.say_later("CDL07_", t, Screen::Lose);
-			outcome = Screen::Lose;
+			Screen::Qualify => {
+				let winner = self.last.order.first().map_or(ch, |o| self.static_char_of_car(o.car));
+				self.set_graphic(f, "imgItem", &numbered("win_ch", winner, ".tga"));
+				self.set_graphic(f, "imgWinnerName", &numbered("chara_", winner, ".tga"));
+				self.voice.say("CDW", winner);
+				self.say_later("CDQ07_", t, s);
+			}
+			_ => {
+				self.set_graphic(f, "imgItem", &numbered("los_ch", ch, ".tga"));
+				self.voice.say("CDL", ch);
+				self.say_later("CDL07_", t, s);
+			}
 		}
-		// FlowTour: a finished race shows the Results screen first (its Next goes
-		// to the outcome); a race not finished goes back to the Track screen.
-		if r.finished {
-			self.last = r.clone();
-			self.pending_outcome = Some(outcome);
-			self.results.controls.retain(|c| !c.name.starts_with("row"));
-			self.show_results();
-			self.screen = Screen::Results;
+	}
+
+	/// After a race: the menu was started again (no character chosen yet), a track record
+	/// asks its name first, then the flow goes on.
+	fn after_race(&mut self, t: i32, r: &RaceResult, next: Screen) {
+		self.char_chosen = false;
+		self.screen = if self.raced_tour { Screen::Garage } else { Screen::Quick };
+		if self.check_record(t, r) {
+			self.flow_next = Some(next);
 		} else {
-			self.show_tour_track();
-			self.screen = Screen::Track;
+			self.show(next);
 		}
 	}
 
 	/// The menu shows the save's choices.
 	fn apply_player(&mut self) {
-		self.char_chosen = false;
 		self.difficulty = clamp(self.save.difficulty, 0, 2);
 		let nc = self.info.tour_chars.len();
 		self.tour_char = if self.save.tour_char >= 0 && (self.save.tour_char as usize) < nc {
@@ -1495,6 +1797,7 @@ impl Menu {
 		if self.save.quick_track >= 0 && (self.save.quick_track as usize) < self.info.quick_tracks.len() {
 			self.track_ix = self.save.quick_track as usize;
 		}
+		self.diff_choice = self.difficulty;
 		self.show_difficulty();
 		self.show_character();
 		self.show_track();
@@ -1534,6 +1837,11 @@ impl Menu {
 		}
 		self.store_player();
 		self.save.defaults(&self.static_ini, self.info.tour_chars.len() as i32);
+		let (mut raser, mut game) = (IniFile::default(), IniFile::default());
+		raser.load(&find_file_ci(&self.data_dir, "Raser.ini"));
+		game.load(&find_file_ci(&self.data_dir, "game.ini"));
+		self.save.installed(&raser, &game);
+		self.char_chosen = false;
 		self.save.name = name.chars().take(SaveGame::NAME_LENGTH as usize).collect();
 		// DEFAULTCHAR is a list index, not a character id (static.ini TOURRACE
 		// DEFAULTCHAR=2 is Katharina, the third Tour character).
@@ -1541,33 +1849,26 @@ impl Menu {
 		self.save.quick_char = clamp(self.info.quick_default_char, 0, (self.info.quick_chars.len() as i32 - 1).max(0));
 		self.current = n;
 		self.apply_player();
+		self.apply_volumes();
 		self.show_mode();
 		self.store_player();
 		true
 	}
 
-	/// TfrmPlayer.UpdateScreen: the current player first, then the others, then an empty
-	/// place for a new one. The buttons' Tag is the player's number (-1: new).
+	/// TfrmPlayer.UpdateScreen: the current player first, then the others; the places left
+	/// are for new ones (defEmpty, Tag -1). The buttons' Tag is the player's number.
 	fn show_players(&mut self) {
 		let current = self.current;
 		let others: Vec<i32> = self.players.list().into_iter().filter(|&n| n != current).collect();
+		let empty = self.menu_ini.get("MENUSTRINGS", "17");
 		for b in 0..5usize {
 			let bn = format!("btn{b}");
 			if self.playerf.get(&bn).is_none() {
 				continue;
 			}
-			let mut who = if b == 0 {
-				current
-			} else if b - 1 < others.len() {
-				others[b - 1]
-			} else {
-				-2
-			};
-			if b > 0 && who == -2 && b - 1 == others.len() && self.players.free_slot() >= 0 {
-				who = -1;
-			}
+			let who = if b == 0 { current } else { others.get(b - 1).copied().unwrap_or(-1) };
 			self.slot_player.insert(bn.clone(), who);
-			let mut look = None;
+			let mut look = ("butp1".to_string(), empty.clone());
 			if who >= 0 {
 				let (nm, pc) = if who == current {
 					(self.save.name.clone(), self.tour_char as i32)
@@ -1579,21 +1880,21 @@ impl Menu {
 				} else {
 					self.info.tour_chars[pc.max(0) as usize % self.info.tour_chars.len()]
 				};
-				look = Some((numbered("PCH", ch, ""), nm));
+				look = (numbered("PCH", ch, ""), nm);
 			}
 			let Some(c) = self.playerf.controls.iter_mut().find(|c| c.name == bn) else {
 				continue;
 			};
-			c.visible = who != -2;
+			c.visible = true;
+			set_look(c, &mut self.res, &look.0);
+			c.caption = look.1;
 			c.show_caption = true;
-			c.font_px = 16.0;
-			if who == -1 {
-				set_look(c, &mut self.res, "butp1");
-				c.caption = String::new();
-			} else if let Some((prefix, nm)) = look {
-				set_look(c, &mut self.res, &prefix);
-				c.caption = nm;
-			}
+			c.font_px = 11.0;
+			c.colour = rgb(0, 0, 0);
+			c.definition = if who >= 0 { "defChar" } else { "defEmpty" }.to_string();
+			// The CaptionRect FUN_004946e8 gives a character's (its setters 0x4678f0 and
+			// 0x467904 are Right and Top); defEmpty has none: all of it.
+			c.caption_rect = Some(if who >= 0 { (10, 0x87, 0x73, 0x9b) } else { (0, 0, c.w, c.h) });
 		}
 		if let Some(c) = self.playerf.get("btnDeletePlayer") {
 			c.enabled = !others.is_empty();
@@ -1695,6 +1996,16 @@ impl Menu {
 
 	fn open_options(&mut self) {
 		self.edit = self.save.clone();
+		// The sliders start at 0: going to the volumes sounds as moving them does.
+		if self.edit.voices_volume != 0 || self.edit.fx_volume != 0 {
+			self.voice.wave(&self.voice.irritating);
+		}
+		self.settings_to_options();
+		self.open_dialog(F::Options, false);
+	}
+
+	/// TfrmOptions.CopySettingsToControls
+	fn settings_to_options(&mut self) {
 		for t in 0..4 {
 			let on = t == (self.edit.control_type & 3);
 			set_checked(&mut self.options, CONTROL_RADIO[t as usize], on);
@@ -1702,9 +2013,8 @@ impl Menu {
 		self.set_control(self.edit.control_type & 3);
 		let start_info = self.edit.flags[SaveGame::SHOW_START_INFO] != 0;
 		set_checked(&mut self.options, "chkStartInfoOn", start_info);
-		let d3 = self.edit.resolution >= 3 && self.edit.resolution != 5;
-		set_checked(&mut self.options, "chkVideo3d", d3);
 		let r = self.edit.resolution;
+		set_checked(&mut self.options, "chkVideo3d", mode_3d(r));
 		set_checked(&mut self.options, "optVideoLow", r == 0 || r == 6);
 		set_checked(&mut self.options, "optVideoMedium", r == 1 || r == 3);
 		set_checked(&mut self.options, "optVideoHigh", !(r == 0 || r == 6 || r == 1 || r == 3));
@@ -1712,60 +2022,100 @@ impl Menu {
 		*self.slider("sldrMusic") = if self.edit.flags[SaveGame::MUSIC_ON] != 0 { self.edit.music_volume } else { 0 };
 		*self.slider("sldrSound") = if self.edit.flags[SaveGame::FX_ON] != 0 { self.edit.fx_volume } else { 0 };
 		*self.slider("sldrVoice") = self.edit.voices_volume;
-		self.open_dialog(F::Options, false);
 	}
 
-	/// The advanced video settings (TfrmDisplaySettings): CopySettingsToControls
-	/// from the Options edit copy.
+	/// TfrmOptions.CopyControlsToSettings
+	fn options_to_settings(&mut self) {
+		self.edit.flags[SaveGame::SHOW_START_INFO] = checked(&mut self.options, "chkStartInfoOn") as u8;
+		let d3 = checked(&mut self.options, "chkVideo3d");
+		let r = self.edit.resolution;
+		let custom = !(r == 0 || r == 6 || r == 1 || r == 3 || r == 4);
+		if !custom {
+			self.edit.resolution = if checked(&mut self.options, "optVideoLow") {
+				if d3 { 6 } else { 0 }
+			} else if checked(&mut self.options, "optVideoMedium") {
+				if d3 { 3 } else { 1 }
+			} else {
+				4
+			};
+		}
+		self.edit.music_volume = *self.slider("sldrMusic");
+		self.edit.fx_volume = *self.slider("sldrSound");
+		self.edit.voices_volume = *self.slider("sldrVoice");
+		self.edit.flags[SaveGame::MUSIC_ON] = (self.edit.music_volume > 0) as u8;
+		self.edit.flags[SaveGame::FX_ON] = (self.edit.fx_volume > 0) as u8;
+	}
+
+	/// The advanced video settings (TfrmDisplaySettings.CopySettingsToControls), from the
+	/// Options edit copy. What only the 3D modes have is disabled in the others.
 	fn open_display(&mut self) {
+		self.options_to_settings();
 		let e = self.edit.clone();
-		// Tab captions come from the caps' btnGeneral/btnProblems entries.
-		let cap = |m: &Menu, k: &str, def: &str| {
-			m.res.caps.as_ref().map_or(def.to_string(), |c| c.get_or("TfrmDisplaySettings", k, def))
-		};
-		let g = cap(self, "btnGeneral.Caption", "Algemeen");
-		let p = cap(self, "btnProblems.Caption", "Problemen");
+		let d3 = mode_3d(e.resolution);
+		let text = |m: &Menu, k: &str| m.menu_ini.get("MENUSTRINGS", k);
+		let (general, problems, texture) = (text(self, "22"), text(self, "23"), text(self, "3"));
 		let f = self.form(F::Display);
 		f.page = 0;
-		set_checked(f, "optLowDetail", e.texture_memory == 0);
-		set_checked(f, "optMediumDetail", e.texture_memory == 1);
-		set_checked(f, "optHighDetail", e.texture_memory >= 2);
-		set_checked(f, "btnBrightnessDark", e.gamma == 2);
-		set_checked(f, "btnBrightnessLight", e.gamma == 1);
-		set_checked(f, "chkMipMapping", e.flags[SaveGame::MIPMAPPING] != 0);
-		set_checked(f, "btnAlphaBlending", e.flags[SaveGame::ALPHA_BLENDING] != 0);
-		set_checked(f, "btnBilinearFiltering", e.flags[SaveGame::BILINEAR] != 0);
-		set_checked(f, "btnWaitVbl", e.flags[SaveGame::WAIT_VBL] != 0);
-		set_checked(f, "btnRenderToVideoMemory", e.render_focus == 0);
-		if let Some(c) = f.get("pnlGeneral") {
-			c.caption = g;
+		for (name, on, only_3d) in [
+			("chkMipMapping", e.flags[SaveGame::MIPMAPPING] != 0, true),
+			("optLowDetail", e.texture_memory == 0, true),
+			("optMediumDetail", e.texture_memory == 1, true),
+			("optHighDetail", e.texture_memory == 2, true),
+			("btnBilinearFiltering", e.flags[SaveGame::BILINEAR] != 0, true),
+			("btnAlphaBlending", e.flags[SaveGame::ALPHA_BLENDING] != 0, true),
+			("btnRenderToVideoMemory", e.render_focus == 0, false),
+			("btnWaitVbl", e.flags[SaveGame::WAIT_VBL] != 0, false),
+			("btnBrightnessLight", e.gamma == 0, true),
+			("btnBrightnessDark", e.gamma == 1, true),
+		] {
+			if let Some(c) = f.get(name) {
+				c.checked = on;
+				c.enabled = d3 || !only_3d;
+			}
 		}
-		if let Some(c) = f.get("pnlProblems") {
-			c.caption = p;
+		for (name, text) in [("pnlGeneral", general), ("pnlProblems", problems), ("grpTexture", texture)] {
+			if let Some(c) = f.get(name) {
+				c.caption = text;
+			}
 		}
 		if let Some(c) = f.get("cboDriver") {
-			if c.items.is_empty() {
-				c.items.push("OpenGL".to_string());
-			}
-			c.value = 0;
 			c.colour = rgb(0, 0, 0);
+			c.value = -1;
+			if e.driver >= 0 && e.driver < c.items.len() as i32 - 1 {
+				c.value = e.driver + 1;
+			}
 		}
-		if let Some(c) = f.get("cboResolution") {
-			c.colour = rgb(0, 0, 0);
-			if c.items.is_empty() {
-				c.items = ["320x200", "640x480", "800x600", "1024x768"].iter().map(|s| s.to_string()).collect();
-			}
-			c.value = match e.resolution {
-				0 | 6 => 0,
-				1 => 1,
-				3 => 2,
-				_ => 3,
-			};
+		self.display_driver();
+		if let Some(c) = self.displayf.get("cboResolution") {
+			c.enabled = d3;
 		}
 		self.open_dialog(F::Display, false);
 	}
 
-	/// CopyControlsToSettings for the display dialog, into the Options edit copy.
+	/// TfrmDisplaySettings.cboDriverChange. The port has only the DFM's drivers (standard,
+	/// automatic), and those one resolution: 3 in 3D, 1 without.
+	fn display_driver(&mut self) {
+		let driver = self.displayf.get("cboDriver").map_or(-1, |c| c.value);
+		// cboDriverChange (0x4882f4) adds mode 3 or 1 of the table at 0x4ab4d8 as "%d x %d"
+		// (0x488248): 640x480x16, and an entry of zeroes.
+		let name = if mode_3d(self.edit.resolution) { "640 x 480" } else { "0 x 0" };
+		if let Some(c) = self.displayf.get("cboResolution") {
+			c.colour = rgb(0, 0, 0);
+			c.items.clear();
+			c.value = -1;
+			if driver >= 0 {
+				c.items.push(name.to_string());
+				c.value = 0;
+				c.enabled = false;
+			}
+		}
+		if driver >= 0 {
+			self.save.render_focus = 1;
+			set_checked(&mut self.displayf, "btnRenderToVideoMemory", false);
+		}
+	}
+
+	/// TfrmDisplaySettings.CopyControlsToSettings; Options shows the settings again.
 	fn display_ok(&mut self) {
 		let chk = |m: &mut Menu, n: &str| checked(m.form(F::Display), n);
 		self.edit.flags[SaveGame::ALPHA_BLENDING] = chk(self, "btnAlphaBlending") as u8;
@@ -1773,24 +2123,21 @@ impl Menu {
 		self.edit.flags[SaveGame::WAIT_VBL] = chk(self, "btnWaitVbl") as u8;
 		self.edit.flags[SaveGame::MIPMAPPING] = chk(self, "chkMipMapping") as u8;
 		self.edit.render_focus = if chk(self, "btnRenderToVideoMemory") { 0 } else { 1 };
-		self.edit.texture_memory = if chk(self, "optLowDetail") {
-			0
+		self.edit.texture_memory = if chk(self, "optHighDetail") {
+			2
 		} else if chk(self, "optMediumDetail") {
 			1
 		} else {
-			2
-		};
-		self.edit.gamma = if chk(self, "btnBrightnessDark") {
-			2
-		} else if chk(self, "btnBrightnessLight") {
-			1
-		} else {
 			0
 		};
-		if let Some(c) = self.form(F::Display).get("cboResolution") {
-			self.edit.resolution = [0, 1, 3, 4][(c.value.max(0) as usize).min(3)];
+		self.edit.gamma = if chk(self, "btnBrightnessLight") { 0 } else { 1 };
+		let driver = self.displayf.get("cboDriver").map_or(-1, |c| c.value);
+		if driver >= 0 {
+			self.edit.driver = driver - 1;
+			self.edit.resolution = if mode_3d(self.edit.resolution) { 3 } else { 1 };
 		}
 		self.close_dialog();
+		self.settings_to_options();
 	}
 
 	fn key_name(&self, vk: i32) -> String {
@@ -1799,7 +2146,8 @@ impl Menu {
 
 	fn show_keys(&mut self) {
 		for k in 0..7 {
-			let cap = if k as i32 == self.capturing { String::new() } else { self.key_name(self.key_edit[k]) };
+			let blank = k as i32 == self.capturing || self.key_blank[k];
+			let cap = if blank { String::new() } else { self.key_name(self.key_edit[k]) };
 			let capturing = self.capturing;
 			if let Some(c) = self.keyset.get(KEY_BUTTONS[k]) {
 				c.caption = cap;
@@ -1815,20 +2163,44 @@ impl Menu {
 		}
 	}
 
-	/// The keys dialog's every frame: the key pressed while one is being chosen.
-	fn keyset_frame(&mut self) {
+	/// The keys dialog's every frame: the key pressed while one is being chosen
+	/// (TfrmKeySettings.FormKeyDown). One that isn't in [CONTROLKEYS] ends the choice.
+	fn keyset_frame(&mut self, key: i32) {
 		if self.capturing < 0 {
 			return;
 		}
+		if self.key_held {
+			self.key_held = self.key_names.iter().any(|(vk, _)| *vk > 0 && keyispressed(*vk));
+			return;
+		}
+		let mut chosen = None;
 		for i in 0..self.key_names.len() {
 			let vk = self.key_names[i].0;
-			if vk > 0 && keyispressed(vk) {
-				self.key_edit[self.capturing as usize] = vk;
-				self.capturing = -1;
-				self.show_keys();
-				return;
+			if vk > 0 && (keyispressed(vk) || vk == vk_of(key)) {
+				chosen = Some(vk);
+				break;
 			}
 		}
+		if let Some(vk) = chosen {
+			let k = self.capturing as usize;
+			self.key_edit[k] = vk;
+			self.end_capture(false);
+		} else if key != KEY_NONE {
+			self.end_capture(true);
+		}
+	}
+
+	/// FUN_00491c7c: the button chosen for gets the focus back; without a key chosen it
+	/// keeps the one it had but stays empty.
+	fn end_capture(&mut self, blank: bool) {
+		if self.capturing < 0 {
+			return;
+		}
+		let k = self.capturing as usize;
+		self.key_blank[k] = blank;
+		self.capturing = -1;
+		self.show_keys();
+		self.keyset.set_focus(KEY_BUTTONS[k]);
 	}
 
 	/// The joystick's and the wheel's sensitivity.
@@ -1849,7 +2221,7 @@ impl Menu {
 	/// the box "show this again"; Annuleren stays.
 	fn race_with_info(&mut self, go: Screen) {
 		if self.save.flags[SaveGame::SHOW_START_INFO] == 0 {
-			self.screen = go;
+			self.show(go);
 			return;
 		}
 		self.start_race = Some(go);
@@ -1891,34 +2263,33 @@ impl Menu {
 
 	/// Einde (TfrmCloseDlg): back to the main screen, or stop playing.
 	fn ask_close(&mut self) {
+		// TfrmQuickRace.btnCloseClick stops timCycler; staying doesn't start it again.
+		if self.screen == Screen::Quick {
+			self.cycling = false;
+		}
 		set_checked(&mut self.closedlg, "optMainScreen", true);
 		set_checked(&mut self.closedlg, "optQuit", false);
 		self.open_dialog(F::CloseDlg, false);
 	}
 
 	/// A new track record (CheckIfBestLap): any lap of a finished race under the track's
-	/// best; TfrmHighScoreDlg asks the name (the player's to start with) until one is
+	/// best, if it has one; TfrmHighScoreDlg asks the name (the player's to start with) until one is
 	/// given.
-	fn check_record(&mut self, t: i32, r: &RaceResult) {
+	fn check_record(&mut self, t: i32, r: &RaceResult) -> bool {
 		if !r.finished {
-			return;
+			return false;
 		}
-		let rec = self.record(t);
-		let have = rec.is_some();
-		let ms = rec.map_or(0, |r| r.0);
-		let mut best = if have { ms } else { 0x7fffffff };
-		for &lap in &r.lap_times {
-			best = best.min((lap * 1000.0 + 0.5) as i32);
-		}
-		if best <= 0 || (have && best >= ms) || best == 0x7fffffff {
-			return;
-		}
+		let record = self.record(t).map_or(0, |r| r.0);
+		let Some(best) = new_record(&r.lap_times, record) else {
+			return false;
+		};
 		self.port_ini.set_int("HIGHSCORES", &t.to_string(), best);
 		self.port_ini.save(&self.port_ini_path);
 		self.record_track = t;
 		*self.highscore.text() = self.save.name.clone();
-		let _ = self.voice.say("aud", 2) || self.voice.play("aud2.wav");
+		self.voice.play("aud2.wav");
 		self.open_dialog(F::HighScore, true);
+		true
 	}
 
 	fn item_top(&self, k: usize) -> i32 {
@@ -1943,10 +2314,12 @@ impl Menu {
 			let id = self.agent_ini.get_int(&sec, &k, -1);
 			self.balloon.items.push((k, id));
 		}
-		if self.balloon.items.is_empty() {
-			// No agent items: she still speaks, then the first help topic shows.
+		if !self.has_agent {
+			// FUN_0049eb00: the first question's topic at once.
 			self.voice.say("cmh", 7);
-			self.open_topic(1);
+			if let Some(id) = self.balloon.items.first().map(|i| i.1) {
+				self.open_topic(id);
+			}
 			return;
 		}
 		self.balloon.title = self.agent_ini.get_or(&cls, "Caption", "Help");
@@ -2087,29 +2460,25 @@ impl Menu {
 				self.show_mode();
 			}
 			Act::Go(s) => {
-				if s == Screen::Difficulty {
-					self.show_difficulty();
-				}
-				self.screen = s;
+				self.show(s);
 			}
-			Act::ResultsNext => {
-				self.screen = self.pending_outcome.take().unwrap_or(Screen::Quick);
-			}
-			Act::ShowCurrent => self.show_current(),
+			Act::ResultsNext => self.show(after_results(self.flags, self.quick)),
+			Act::ShowCurrent => self.show(Screen::CurrentChar),
 			Act::Difficulty(d) => {
-				self.difficulty = d;
+				self.diff_choice = d;
 				self.show_difficulty();
 			}
 			// TfrmDifficulty's FlowToNext: the character the player has once they have chosen
 			// one (TfrmCurrentChar), else the choice.
 			Act::DiffNext => {
-				if self.quick {
-					self.screen = Screen::Quick;
+				self.difficulty = self.diff_choice;
+				self.show(if self.quick {
+					Screen::Quick
 				} else if self.char_chosen {
-					self.show_current();
+					Screen::CurrentChar
 				} else {
-					self.screen = Screen::Character;
-				}
+					Screen::Character
+				});
 			}
 			Act::StepTrack(d) => {
 				step(&mut self.track_ix, self.info.quick_tracks.len(), d);
@@ -2127,45 +2496,29 @@ impl Menu {
 				self.show_character();
 			}
 			Act::CharNext => {
-				self.choose_tour_track();
+				self.test_tour_start();
 				let ch = self.tour_ch();
 				self.voice.say("CCS", ch);
 				self.char_leave = 2.0;
 			}
-			Act::ChooseChar => {
-				self.show_character();
-				self.screen = Screen::Character;
-			}
+			Act::ChooseChar => self.show(Screen::Character),
 			Act::CurrentNext => {
-				self.choose_tour_track();
-				self.cycle = 0;
-				self.show_tour_track();
-				self.screen = Screen::Track;
+				self.test_tour_start();
+				self.show(Screen::Track);
 			}
 			Act::PrevTrack => {
-				if self.tour_ix > 0 {
-					self.tour_ix -= 1;
-				}
-				self.cycle = 0;
+				self.tour_ix = self.tour_ix.saturating_sub(1);
 				self.show_tour_track();
 			}
 			Act::NextTrack => {
 				self.tour_ix += 1;
-				self.cycle = 0;
 				self.show_tour_track();
 			}
 			Act::TrackNext => {
-				self.save.tour_track = self.tour_ix as i32;
-				self.show_garage();
-				// FUN_00499538: D.T. Harry's comment on coming in.
-				self.voice.say(if self.just_qualified { "CGR" } else { "CBR" }, 7);
-				self.screen = Screen::Garage;
+				self.save.track_to_drive = self.tour_tr();
+				self.show(Screen::Garage);
 			}
-			Act::TrackScreen => {
-				self.cycle = 0;
-				self.show_tour_track();
-				self.screen = Screen::Track;
-			}
+			Act::TrackScreen => self.show(Screen::Track),
 			Act::StepTuneUp(d) => {
 				self.tuneup = (self.tuneup + d) % 5;
 				self.show_garage();
@@ -2191,17 +2544,15 @@ impl Menu {
 				self.voice.effect("peep.wav");
 				self.show_garage();
 			}
-			Act::Advance => self.advance(),
+			Act::Advance => self.show(Screen::TrackIntro),
 			// On to the Quick Race while it has D.T. Harry to unlock, else the characters.
 			Act::WinFinalNext => {
 				self.final_sample = 3;
 				if self.save.unlock_popup_shown == 0 {
 					self.quick = true;
-					self.show_mode();
-					self.screen = Screen::Quick;
+					self.show(Screen::Quick);
 				} else {
-					self.show_character();
-					self.screen = Screen::Character;
+					self.show(Screen::Character);
 				}
 			}
 			Act::IntroSkip => self.intro_leave = 0.01,
@@ -2248,10 +2599,10 @@ impl Menu {
 			Act::ShowVideo => self.show_video(false),
 			Act::Video3dToggle => self.show_video(true),
 			Act::OpenOptions => self.open_options(),
-			// The sliders let one hear the volume (wavIrritatingAsHell): music changes the
-			// playing menu music, sound its own effects peep, voices a voice-volume peep.
+			// The sliders let one hear the volume: music changes the playing menu music, the other
+			// two play wavIrritatingAsHell, at the effects volume from before the change.
 			Act::SliderMusic => {
-				let v = *self.slider("sldrMusic") as f32 / 100.0;
+				let v = menu_gain(*self.slider("sldrMusic"));
 				if self.music_on {
 					if v <= 0.0 {
 						if self.music_voice != 0 {
@@ -2268,34 +2619,16 @@ impl Menu {
 				}
 			}
 			Act::SliderSound => {
-				self.voice.effects = *self.slider("sldrSound") as f32 / 100.0;
-				self.voice.effect("peep.wav");
+				self.voice.wave(&self.voice.irritating);
+				self.voice.effects = menu_gain(*self.slider("sldrSound"));
 			}
 			Act::SliderVoice => {
-				self.voice.voices = *self.slider("sldrVoice") as f32 / 100.0;
-				let v = self.voice.voices;
-				self.voice.effect_at("peep.wav", v);
+				self.voice.wave(&self.voice.irritating);
+				self.voice.voices = menu_gain(*self.slider("sldrVoice"));
 			}
 			Act::OptionsOk => {
-				self.edit.flags[SaveGame::SHOW_START_INFO] = checked(&mut self.options, "chkStartInfoOn") as u8;
-				let d3 = checked(&mut self.options, "chkVideo3d");
-				let r = self.edit.resolution;
-				let custom = !(r == 0 || r == 6 || r == 1 || r == 3 || r == 4);
-				if !custom {
-					self.edit.resolution = if checked(&mut self.options, "optVideoLow") {
-						if d3 { 6 } else { 0 }
-					} else if checked(&mut self.options, "optVideoMedium") {
-						if d3 { 3 } else { 1 }
-					} else {
-						4
-					};
-				}
-				self.edit.music_volume = *self.slider("sldrMusic");
-				self.edit.fx_volume = *self.slider("sldrSound");
-				self.edit.voices_volume = *self.slider("sldrVoice");
-				self.edit.flags[SaveGame::MUSIC_ON] = (self.edit.music_volume > 0) as u8;
-				self.edit.flags[SaveGame::FX_ON] = (self.edit.fx_volume > 0) as u8;
-				// Only the settings: the Tour went on meanwhile in nothing, but keep it as is.
+				self.options_to_settings();
+				// Only the settings; the Tour's characters stay as they are.
 				let chars = std::mem::take(&mut self.save.chars);
 				self.save = self.edit.clone();
 				self.save.chars = chars;
@@ -2309,20 +2642,26 @@ impl Menu {
 			}
 			Act::Nothing => {}
 			Act::CaptureKey(k) => {
+				self.end_capture(true);
 				self.capturing = k;
+				self.key_held = true;
 				self.show_keys();
 			}
 			Act::KeyDefaults => {
+				// Straight into the settings the dialog changes, Cancel or not (0x492644).
 				let mut d = SaveGame::default();
 				d.defaults(&self.static_ini, 0);
+				self.edit.keys = d.keys;
+				self.edit.control_type = d.control_type;
+				self.edit.joy_sensitivity = d.joy_sensitivity;
+				self.edit.wheel_sensitivity = d.wheel_sensitivity;
 				self.key_edit = d.keys;
+				self.key_blank = [false; 7];
 				self.capturing = -1;
 				self.show_keys();
 			}
 			Act::KeysOk => {
-				if self.capturing >= 0 {
-					return;
-				}
+				self.end_capture(true);
 				let mut twice = 0;
 				for i in 0..6 {
 					for j in i + 1..7 {
@@ -2361,6 +2700,7 @@ impl Menu {
 			Act::Controls => match self.edit.control_type {
 				0 => {
 					self.key_edit = self.edit.keys;
+					self.key_blank = [false; 7];
 					self.capturing = -1;
 					self.show_keys();
 					self.open_dialog(F::KeySet, false);
@@ -2374,7 +2714,15 @@ impl Menu {
 				self.store_player();
 				self.close_dialog();
 				if let Some(s) = self.start_race {
-					self.screen = s;
+					self.show(s);
+				}
+			}
+			// TfrmQuickRace.FlowToNext: timCycler goes on.
+			Act::StartInfoCancel => {
+				self.close_dialog();
+				if self.screen == Screen::Quick {
+					self.cycling = true;
+					self.next_cycle = sys_ticks().wrapping_add(2000);
 				}
 			}
 			Act::RaceWithInfo(s) => self.race_with_info(s),
@@ -2385,9 +2733,13 @@ impl Menu {
 			Act::DisplayToggle(name) => {
 				self.form(F::Display).click(&name);
 			}
+			Act::DisplayDriver => self.display_driver(),
+			// btnHelpStdClick: its own topics, one for each tab
+			Act::DisplayHelp => self.open_topic(if self.displayf.page == 0 { 15 } else { 14 }),
 			Act::CloseDlgOk => {
 				self.close_dialog();
-				self.screen = if checked(&mut self.closedlg, "optQuit") { Screen::Quit } else { Screen::Main };
+				let quit = checked(&mut self.closedlg, "optQuit");
+				self.show(if quit { Screen::Quit } else { Screen::Main });
 			}
 			Act::HighScoreOk => {
 				let nm = self.highscore.text().trim_end_matches(' ').to_string();
@@ -2397,7 +2749,9 @@ impl Menu {
 				self.port_ini.set("HIGHSCORES", &format!("name{}", self.record_track), &nm);
 				self.port_ini.save(&self.port_ini_path);
 				self.close_dialog();
-				self.show_track();
+				if let Some(s) = self.flow_next.take() {
+					self.show(s);
+				}
 			}
 			Act::InternetOk => {
 				self.close_dialog();
@@ -2432,7 +2786,13 @@ impl Menu {
 
 	fn draw_screen(&self, f: F, help: bool, agent: bool) {
 		let mut cv = self.cv.borrow_mut();
-		self.form_ref(f).draw(&mut cv, &self.res);
+		// A new record asks its name before any screen is shown (CheckIfBestLap from
+		// StartUp, ahead of FlowTour/FlowQR): behind it is TfrmMain, black.
+		if self.flow_next.is_some() {
+			cv.clear(rgb(0, 0, 0));
+		} else {
+			self.form_ref(f).draw(&mut cv, &self.res);
+		}
 		if help || !agent {
 			for sh in &self.dialogs {
 				self.form_ref(sh.form).draw(&mut cv, &self.res);
@@ -2447,6 +2807,60 @@ impl Menu {
 			}
 		}
 		sys_present(&cv.px);
+	}
+
+	/// The screens' timers, a frame on. They run on behind a dialog, but those that go to
+	/// another screen wait for it.
+	fn timers(&mut self, dt: f32, dialog: bool) {
+		// The character's words, then the track.
+		if self.screen == Screen::Character && !dialog && due(&mut self.char_leave, dt) {
+			self.show(Screen::Track);
+		}
+		if self.screen == Screen::TrackIntro && !dialog && due(&mut self.intro_leave, dt) {
+			self.show(Screen::Track);
+		}
+		if self.screen == Screen::Track && due(&mut self.track_voice_in, dt) {
+			let t = self.tour_tr();
+			let chase = self.info.track(t).chase;
+			self.voice.say(if chase { "CTI08_" } else { "CTI07_" }, t);
+		}
+		if self.screen == self.later.on && due(&mut self.later.r#in, dt) {
+			let (prefix, n) = (self.later.prefix.clone(), self.later.n);
+			self.voice.say(&prefix, n);
+		}
+		if self.screen == Screen::WinFinal && self.final_sample < 3 && {
+			self.final_next -= dt;
+			self.final_next <= 0.0
+		} {
+			const SAID: [Option<&str>; 3] = [Some("cdw07_04.wav"), None, Some("ccw08_05.wav")];
+			let file = match SAID[self.final_sample as usize] {
+				Some(s) => s.to_string(),
+				None => numbered("ccw08_", self.tour_ch(), ".wav"),
+			};
+			self.final_next = if self.voice.play(&file) { self.voice.length + 1.5 } else { 1.5 };
+			self.final_sample += 1;
+		}
+		if self.screen == Screen::WinFinal && self.final_film_on {
+			let n = (sys_ticks().wrapping_sub(self.final_film_start) as f32 / 1000.0 * self.final_film.fps()) as usize;
+			let mut frame = Image::default();
+			// medWinnerNotify: from the start again at its end
+			self.final_film.seek(n % self.final_film.frames().max(1), &mut frame);
+			if let Some(e) = self.final_frame.and_then(|i| self.win_final.extras.get_mut(i)) {
+				e.img = Some(Rc::new(frame));
+			}
+		}
+		if self.cycling && sys_ticks() >= self.next_cycle {
+			self.next_cycle = sys_ticks().wrapping_add(2000);
+			self.cycle = (self.cycle + 1) % 6;
+			let picture = |prefix: &str, t: i32, k: i32| numbered(prefix, t, "") + &numbered("_", k, ".tga");
+			if self.screen == Screen::Track {
+				let t = self.tour_tr();
+				self.set_graphic(F::Track, "imgTrack1", &picture("ttc", t, self.cycle));
+			} else if self.screen == Screen::Quick && !self.info.quick_tracks.is_empty() {
+				let t = self.info.quick_tracks[self.track_ix % self.info.quick_tracks.len()];
+				self.set_graphic(F::Qr, "imgTrack1", &picture("qtc", t, self.cycle));
+			}
+		}
 	}
 
 	fn run(&mut self, screenshot: &str) -> i32 {
@@ -2671,8 +3085,9 @@ impl Menu {
 		self.load(F::Display, "TfrmDisplaySettings", &[]);
 		self.handle(F::Options, "btnVideoAdvancedClick", Act::OpenDisplay);
 		self.handle(F::Display, "btnOkClick", Act::DisplayOk);
-		self.handle(F::Display, "btnCancelClick", Act::DisplayCancel);
-		self.handle(F::Display, "btnHelpStdClick", Act::Help(F::Display));
+		self.handle(F::Display, "btnCancel", Act::DisplayCancel);
+		self.handle(F::Display, "cboDriverChange", Act::DisplayDriver);
+		self.handle(F::Display, "btnHelpStdClick", Act::DisplayHelp);
 		for (lbl, ctl) in [
 			("lblBilinearFilteringClick", "btnBilinearFiltering"),
 			("lblAlphaBlendingClick", "btnAlphaBlending"),
@@ -2687,7 +3102,7 @@ impl Menu {
 
 		// The keys (TfrmKeySettings): click a key's button, then press the key; the names are
 		// menu.ini [CONTROLKEYS] (VK,name). Two actions on one key are refused (TfrmDoubleKeys).
-		for i in 0..self.menu_ini.get_int("CONTROLKEYS", "count", 0) + 1 {
+		for i in 0..self.menu_ini.get_int("CONTROLKEYS", "count", 0) {
 			let f = split_fields(&self.menu_ini.get("CONTROLKEYS", &i.to_string()), ',');
 			if f.len() >= 2 {
 				self.key_names.push((atoi(&f[0]), f[1].clone()));
@@ -2717,7 +3132,7 @@ impl Menu {
 		for f in [F::StartInfo, F::StartInfoKb] {
 			self.handle(f, "lblClickAreaClick", Act::Click(f, "chkStartInfo".to_string()));
 			self.handle(f, "btnOkClick", Act::StartInfoOk(f));
-			self.handle(f, "btnCancel", Act::CloseDialog);
+			self.handle(f, "btnCancel", Act::StartInfoCancel);
 		}
 
 		self.handle(F::CloseDlg, "btnOk1Click", Act::CloseDlgOk);
@@ -2757,11 +3172,11 @@ impl Menu {
 		}
 
 		let mut hunny = AgentCharacter::default();
-		hunny.load(&find_file_ci(&self.menu_dir, "Hunny.acs"));
+		self.has_agent = hunny.load(&find_file_ci(&self.menu_dir, "Hunny.acs"));
 		self.hunny = Rc::new(hunny);
 		self.agent.character = Some(self.hunny.clone());
 		self.agent_ini.load(&find_file_ci(&self.menu_dir, "Agent.ini"));
-		self.helpfile.load(&find_file_ci(&self.menu_dir, "Menu.hlp"));
+		self.has_help = self.helpfile.load(&find_file_ci(&self.menu_dir, "Menu.hlp"));
 
 		// Internet (TfrmInternetDlg): go to the A2 Racer site (static.ini DOWNLOADURL)?
 		self.load(F::Internet, "TfrmInternetDlg", &[]);
@@ -2777,6 +3192,7 @@ impl Menu {
 			F::Qr,
 			F::Results,
 			F::Character,
+			F::Current,
 			F::Track,
 			F::Garage,
 			F::Qualify,
@@ -2803,6 +3219,14 @@ impl Menu {
 		] {
 			self.handle(f, "btnHelpClick", Act::Help(f));
 			self.handle(f, "btnHelp", Act::Help(f));
+			// TGameMenuScreen.FormCreate: no help without its file.
+			let has_help = self.has_help;
+			let form = self.form(f);
+			if !form.dialog
+				&& let Some(c) = form.get("btnHelp")
+			{
+				c.enabled = has_help;
+			}
 		}
 
 		let wanted = self.port_ini.get_int("GENERAL", "CURRENTPLAYER", -1);
@@ -2829,6 +3253,7 @@ impl Menu {
 		}
 		self.music_on = true;
 		self.start_music();
+		self.show(Screen::Main);
 		if self.current < 0 && screenshot.is_empty() {
 			self.open_dialog(F::NewP, true);
 		}
@@ -2864,102 +3289,33 @@ impl Menu {
 			}
 			if let Some(d) = self.dialogs.last().map(|s| s.form) {
 				let top = |m: &Menu| m.dialogs.last().is_some_and(|s| s.form == d);
-				if d == F::KeySet {
-					self.keyset_frame();
+				let capturing = d == F::KeySet && self.capturing >= 0;
+				if capturing && inp.key != KEY_ESCAPE {
+					self.keyset_frame(inp.key);
 				}
 				if top(self) {
 					self.input(d, &inp);
 				}
-				// Escape is the dialog's Cancel (or its cross), Enter its OK (Default).
-				if top(self) && inp.key == KEY_ESCAPE {
-					self.click(d, "btnCancel");
-					if top(self) {
-						self.click(d, "btnClose");
-					}
-				} else if top(self) && inp.key == KEY_ENTER {
-					self.click(d, "btnOk1");
+				// While a key is chosen the dialog's own keys rest, but for Escape.
+				if top(self) && (!capturing || inp.key == KEY_ESCAPE) {
+					self.key(d, inp.key);
 				}
+				self.timers(dt, true);
+				self.paint();
 				self.draw_screen(f, false, false);
 				if !cfg!(target_os = "emscripten") {
 					sys_sleep(10);
 				}
 				continue;
 			}
-			if inp.key == KEY_ESCAPE {
-				self.ask_close();
+			if f == F::Character {
+				self.easter_egg(&inp);
 			}
 			self.input(f, &inp);
-			if self.screen == Screen::Difficulty {
-				self.show_difficulty();
+			if self.dialogs.is_empty() && self.screen_form() == f {
+				self.key(f, inp.key);
 			}
-			if self.screen == Screen::Character {
-				self.char_chosen = true;
-			}
-			// The character's words, then the track.
-			if self.char_leave > 0.0 && {
-				self.char_leave -= dt;
-				self.char_leave <= 0.0
-			} {
-				self.char_leave = -1.0;
-				self.show_tour_track();
-				self.screen = Screen::Track;
-			}
-			if self.track_voice_in > 0.0
-				&& {
-					self.track_voice_in -= dt;
-					self.track_voice_in <= 0.0
-				} && self.screen == Screen::Track
-			{
-				let t = self.tour_tr();
-				let chase = self.info.track(t).chase;
-				self.voice.say(if chase { "CTI08_" } else { "CTI07_" }, t);
-			}
-			if self.later.r#in > 0.0
-				&& {
-					self.later.r#in -= dt;
-					self.later.r#in <= 0.0
-				} && self.screen == self.later.on
-			{
-				let (prefix, n) = (self.later.prefix.clone(), self.later.n);
-				self.voice.say(&prefix, n);
-			}
-			if self.screen == Screen::WinFinal && self.final_sample < 3 && {
-				self.final_next -= dt;
-				self.final_next <= 0.0
-			} {
-				const SAID: [Option<&str>; 3] = [Some("cdw07_04.wav"), None, Some("ccw08_05.wav")];
-				let file = match SAID[self.final_sample as usize] {
-					Some(s) => s.to_string(),
-					None => numbered("ccw08_", self.tour_ch(), ".wav"),
-				};
-				self.final_next = if self.voice.play(&file) { self.voice.length + 1.5 } else { 1.5 };
-				self.final_sample += 1;
-			}
-			if self.screen == Screen::TrackIntro && self.intro_leave > 0.0 && {
-				self.intro_leave -= dt;
-				self.intro_leave <= 0.0
-			} {
-				self.intro_leave = -1.0;
-				self.show_tour_track();
-				self.screen = Screen::Track;
-			}
-			if self.screen == Screen::WinFinal && self.final_film_on {
-				let n =
-					(sys_ticks().wrapping_sub(self.final_film_start) as f32 / 1000.0 * self.final_film.fps()) as usize;
-				let mut frame = Image::default();
-				self.final_film.seek(n.min(self.final_film.frames() - 1), &mut frame);
-				if let Some(e) = self.final_frame.and_then(|i| self.win_final.extras.get_mut(i)) {
-					e.img = Some(Rc::new(frame));
-				}
-			}
-			if self.screen == Screen::Track && sys_ticks() >= self.next_cycle {
-				// tmrSound disables itself after the one voice; the cycler only
-				// swaps preview pictures (and must not restart the voice timer).
-				self.next_cycle = sys_ticks().wrapping_add(2000);
-				self.cycle = (self.cycle + 1) % 6;
-				let t = self.tour_tr();
-				self.set_graphic(F::Track, "imgTrack1", &(numbered("ttc", t, "") + &numbered("_", self.cycle, ".tga")));
-			}
+			self.timers(dt, !self.dialogs.is_empty());
 			if self.screen == Screen::TourRace {
 				let t = self.tour_tr();
 				let tr = self.info.track(t).clone();
@@ -2990,20 +3346,16 @@ impl Menu {
 					);
 				}
 				ro.opponents = !tr.chase;
-				self.just_qualified = false;
-				Mixer::get().stop(self.voice.voice);
+				self.voice.stop();
 				self.stop_music();
 				let mut r = RaceResult::default();
 				race_main(&self.data_dir, &self.race_rcs, &ro, Some(&mut r));
+				self.keep_tune(r.tune);
 				Mixer::get().open();
 				self.start_music();
-				if r.quit {
-					self.show_tour_track();
-					self.screen = Screen::Track;
-				} else {
-					self.tour_outcome(&r);
-					self.check_record(t, &r);
-				}
+				self.raced_tour = true;
+				let next = self.tour_result(&r);
+				self.after_race(t, &r, next);
 				continue;
 			}
 			// TfrmQuickRace's OnShown (0x49c6a0): D.T. Harry chosen, with unlock.wav and
@@ -3019,11 +3371,6 @@ impl Menu {
 				self.store_player();
 				self.voice.play("unlock.wav");
 				self.open_dialog(F::Unlock, false);
-			}
-			if self.screen == Screen::Quick && sys_ticks() >= self.next_cycle {
-				self.next_cycle = sys_ticks().wrapping_add(2000);
-				self.cycle = (self.cycle + 1) % 6;
-				self.show_track();
 			}
 			if self.screen == Screen::Race {
 				let mut ro = RaceOptions::default();
@@ -3068,29 +3415,22 @@ impl Menu {
 					}
 				}
 				self.last = RaceResult::default();
+				self.voice.stop();
 				self.stop_music();
 				race_main(&self.data_dir, &self.race_rcs, &ro, Some(&mut self.last));
+				self.keep_tune(self.last.tune);
 				Mixer::get().open();
 				self.start_music();
-				if self.last.quit || self.last.order.is_empty() {
-					self.screen = Screen::Quick;
-					continue;
-				}
-				if !self.info.quick_tracks.is_empty() {
-					let last = self.last.clone();
-					self.check_record(qt, &last);
-				}
+				self.raced_tour = false;
+				self.flags = RaceFlags { chase: qtr.chase, ..Default::default() };
+				let last = self.last.clone();
 				// FlowQR: Results only for a finished non-chase race.
-				if !self.last.finished || qtr.chase {
-					self.screen = Screen::Quick;
-					continue;
-				}
-				// Drop the rows of an earlier results screen.
-				self.results.controls.retain(|c| !c.name.starts_with("row"));
-				self.show_results();
-				self.screen = Screen::Results;
+				let next =
+					if last.finished && !qtr.chase && !last.order.is_empty() { Screen::Results } else { Screen::Quick };
+				self.after_race(qt, &last, next);
 				continue;
 			}
+			self.paint();
 			self.draw_screen(f, false, true);
 			if !cfg!(target_os = "emscripten") {
 				sys_sleep(10);
@@ -3099,6 +3439,19 @@ impl Menu {
 		self.store_player();
 		0
 	}
+}
+
+/// Counts a running timer (above 0) down; true when it goes off.
+fn due(left: &mut f32, dt: f32) -> bool {
+	if *left <= 0.0 {
+		return false;
+	}
+	*left -= dt;
+	if *left > 0.0 {
+		return false;
+	}
+	*left = -1.0;
+	true
 }
 
 fn step(ix: &mut usize, n: usize, d: i32) {
@@ -3136,7 +3489,11 @@ pub fn menu_main(data_dir: &str, rcs: &Rc<NamedArchive>, screenshot: &str, save_
 	// The menu's font is embedded in the data module's form (MenuFont1: a length, then
 	// the TrueType file).
 	let mut font = TrueType::default();
+	let (mut button, mut radio) = (None, None);
+	let irritating = load_form(&prog, "TfrmOptions").and_then(|mut f| form_wave(&mut f, "wavIrritatingAsHell"));
 	if let Some(mut data) = load_form(&prog, "TData") {
+		button = form_wave(&mut data, "wavBtnDown");
+		radio = form_wave(&mut data, "wavRadioBtn");
 		if let Some(f) = data.find("MenuFont1") {
 			if let Some(v) = f.prop("Data") {
 				let bytes = latin1_bytes(&v.s);
@@ -3207,7 +3564,7 @@ pub fn menu_main(data_dir: &str, rcs: &Rc<NamedArchive>, screenshot: &str, save_
 		displayf: Form::default(),
 		quick: false,
 		screen: Screen::Main,
-		voice: MenuSound { rcs: Some(menu_rcs), dir: menu_dir, ..Default::default() },
+		voice: MenuSound { rcs: Some(menu_rcs), dir: menu_dir, button, radio, irritating, ..Default::default() },
 		dialogs: Vec::new(),
 		port_ini: IniFile::default(),
 		port_ini_path: String::new(),
@@ -3220,16 +3577,19 @@ pub fn menu_main(data_dir: &str, rcs: &Rc<NamedArchive>, screenshot: &str, save_
 		char_ix: 0,
 		cycle: 0,
 		next_cycle: 0,
+		cycling: false,
 		last: RaceResult::default(),
+		raced_tour: false,
+		flags: RaceFlags::default(),
+		diff_choice: 1,
+		flow_next: None,
 		tour_char: 0,
+		egg_click: 0,
 		tour_ix: 0,
 		char_leave: -1.0,
 		track_voice_in: -1.0,
-		just_qualified: false,
 		tuneup: 0,
 		intro_leave: -1.0,
-		tour_done: false,
-		pending_outcome: None,
 		later: Later { prefix: String::new(), n: 0, on: Screen::Main, r#in: -1.0 },
 		final_sample: 3,
 		final_next: 0.0,
@@ -3248,12 +3608,16 @@ pub fn menu_main(data_dir: &str, rcs: &Rc<NamedArchive>, screenshot: &str, save_
 		slider_none: 0,
 		key_names: Vec::new(),
 		key_edit: [0; 7],
+		key_blank: [false; 7],
+		key_held: false,
 		capturing: -1,
 		start_race: None,
 		record_track: -1,
 		hunny: Rc::new(AgentCharacter::default()),
 		agent: AgentPlayer::default(),
+		has_agent: false,
 		helpfile: WinHelp::default(),
+		has_help: false,
 		balloon: Balloon { w: 170, hover: -1, ..Default::default() },
 		topic: HelpTopic::default(),
 	};
@@ -3263,6 +3627,91 @@ pub fn menu_main(data_dir: &str, rcs: &Rc<NamedArchive>, screenshot: &str, save_
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// fill_tour for track 3 of 10, the character's next one given.
+	fn race(next: i32, chase: bool, finished: bool, position: i32) -> (i32, RaceFlags) {
+		let mut n = next;
+		let f = fill_tour(&mut n, 3, 10, chase, finished, position, 2);
+		(n, f)
+	}
+
+	#[test]
+	fn tour_race_opens_the_next_track() {
+		assert_eq!(race(3, false, true, 1), (4, RaceFlags { first: true, ..Default::default() }));
+		// The qualifying position counts from 0.
+		assert_eq!(race(3, false, true, 3), (4, RaceFlags { qualified: true, ..Default::default() }));
+		assert_eq!(race(3, false, true, 4), (3, RaceFlags::default()));
+		assert_eq!(race(3, false, false, 1), (3, RaceFlags::default()));
+		// Driven again, only a chase opens another one.
+		assert_eq!(race(5, false, true, 1).0, 5);
+		assert_eq!(race(5, true, true, 1), (6, RaceFlags { chase: true, qualified: true, ..Default::default() }));
+		assert_eq!(race(10, true, true, 1).0, 10);
+		let mut next = 9;
+		assert!(fill_tour(&mut next, 9, 10, true, true, 1, 0).last);
+		assert_eq!(next, 10);
+	}
+
+	#[test]
+	fn tour_flow() {
+		let normal = RaceFlags::default();
+		let chase = RaceFlags { chase: true, ..normal };
+		assert_eq!(flow_tour(normal, false, true), Screen::Track);
+		assert_eq!(flow_tour(normal, true, false), Screen::Results);
+		assert_eq!(flow_tour(chase, false, false), Screen::Track);
+		assert_eq!(flow_tour(chase, false, true), Screen::LoseChase);
+		let won = RaceFlags { qualified: true, ..chase };
+		assert_eq!(flow_tour(won, true, false), Screen::WinChase);
+		assert_eq!(flow_tour(RaceFlags { last: true, ..won }, true, false), Screen::WinFinal);
+		assert_eq!(after_results(RaceFlags { first: true, ..normal }, false), Screen::Win);
+		assert_eq!(after_results(RaceFlags { qualified: true, ..normal }, false), Screen::Qualify);
+		assert_eq!(after_results(normal, false), Screen::Lose);
+		assert_eq!(after_results(normal, true), Screen::Quick);
+	}
+
+	#[test]
+	fn records_only_beat_a_record() {
+		assert_eq!(new_record(&[61.5, 60.25], 61000), Some(60250));
+		assert_eq!(new_record(&[61.0], 61000), None);
+		assert_eq!(new_record(&[61.0], 0), None);
+		assert_eq!(new_record(&[], 61000), None);
+	}
+
+	#[test]
+	fn static_tracks_and_characters() {
+		let mut ini = IniFile::default();
+		ini.set_int("GENERAL", "TRACKCOUNT", 3);
+		ini.set_int("GENERAL", "CHARCOUNT", 1);
+		ini.set("TRACK0", "CHASETIME", "120,100,80");
+		ini.set("TRACK1", "CHASETIME", "0,100,80");
+		ini.set_int("char0", "speed", 4);
+		let mut s = Static::default();
+		s.load(&ini);
+		assert!(s.track(0).chase && !s.track(1).chase && !s.track(2).chase);
+		let c = s.character(0);
+		assert_eq!((c.speed, c.accel, c.handling, c.brakes, c.car), (4, 0, 0, 0, 0));
+	}
+
+	#[test]
+	fn volume_curves() {
+		assert_eq!([0, 50, 100].map(|v| (race_volume(v) * 100.0).round() as i32), [1, 90, 99]);
+		assert_eq!(menu_gain(0), 0.0);
+		// -1 dB at the top, 10^2.801 = 632 hundredths of a dB half way.
+		assert!((menu_gain(100) - 10f32.powf(-100.0 / 2000.0)).abs() < 1e-6);
+		assert!((menu_gain(50) - 10f32.powf(-632.0 / 2000.0)).abs() < 1e-6);
+	}
+
+	#[test]
+	fn timers_go_off_once() {
+		let mut left = 0.05;
+		assert!(!due(&mut left, 0.03));
+		assert!(due(&mut left, 0.03));
+		assert!(!due(&mut left, 0.03));
+	}
+
+	#[test]
+	fn keys_as_windows_codes() {
+		assert_eq!([KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN, 'a' as i32, 13].map(vk_of), [37, 38, 39, 40, 65, 13]);
+	}
 
 	#[test]
 	fn formats_the_first_place_bonus() {

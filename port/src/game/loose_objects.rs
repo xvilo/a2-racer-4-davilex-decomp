@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use crate::engine::collision::CollisionWorld;
+use crate::engine::collision::{CollisionWorld, Pole};
 use crate::engine::mesh::Mesh;
 use crate::engine::render::{Renderer, gl_rotate};
 use crate::engine::texture::TextureManager;
@@ -62,7 +62,12 @@ pub struct LooseObject {
 	pub tilt_rate: f32,
 	pub tilt_axis: [f32; 2],
 	pub moving: bool,
-	/// Its particles came out since it was last at rest.
+	/// Turns about the vertical only.
+	pub upright: bool,
+	/// It hangs by its origin.
+	pub hangs: Option<Swing>,
+	/// Knocked since it was last at rest: its sound and its particles came with the first
+	/// knock (0x4544c0 leaves states 1 to 3 alone).
 	pub burst: bool,
 	/// It has just come to lie on the ground (cleared by the race).
 	pub fell: bool,
@@ -94,6 +99,8 @@ impl Default for LooseObject {
 			tilt_rate: 0.0,
 			tilt_axis: [1.0, 0.0],
 			moving: false,
+			upright: false,
+			hangs: None,
 			burst: false,
 			fell: false,
 			chunk: 0,
@@ -108,6 +115,37 @@ pub struct LooseObjects {
 	index: BTreeMap<usize, usize>,
 }
 
+/// What hangs swings as a pendulum about its origin.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Swing {
+	/// The bounds, across, of its low end (the container on its cable).
+	min: [f32; 2],
+	max: [f32; 2],
+	/// How far its low end is out, radians, along x and z; and radians/s.
+	out: [f32; 2],
+	rate: [f32; 2],
+}
+
+impl Swing {
+	/// How far below the origin its centre of mass is, of the whole length: that of a cable
+	/// spreading to a container, as the hull round them has it.
+	const CENTRE: f32 = 0.75;
+	/// How tall the low end is, that cars run into.
+	const LOW: f32 = 34.0;
+
+	fn update(&mut self, dt: f32, length: f32) {
+		for k in 0..2 {
+			// Ipion's damping, 0.6 (0x4a9130).
+			self.rate[k] -= (9.81 / (length * Self::CENTRE) * self.out[k].sin() + 0.6 * self.rate[k]) * dt;
+			self.out[k] += self.rate[k] * dt;
+		}
+	}
+
+	fn still(&self) -> bool {
+		self.out[0].hypot(self.out[1]) < 1e-3 && self.rate[0].hypot(self.rate[1]) < 1e-3
+	}
+}
+
 #[derive(Clone)]
 struct ScriptPhysics {
 	mass: f32,
@@ -117,6 +155,8 @@ struct ScriptPhysics {
 	unmovable: bool,
 	sound: String,
 	sound_loops: bool,
+	hangs: bool,
+	upright: bool,
 }
 
 fn lower(s: &str) -> String {
@@ -135,7 +175,8 @@ fn min(a: f32, b: f32) -> f32 {
 /// InitPhysics arguments as double literals (the bytes 03 01 01 00 01 and the double) plus
 /// an int literal (03 01 02 00 02 and the i32: the unmovable flag), then calls
 /// CScriptedObject's method 3 (3c 03 00) — or, for the two containers, method 1 with the
-/// same argument shape. A string literal (03 01 03 00 03, a u16 length and the text) names
+/// same argument shape. Those then get a constraint: method 5 with a 1 hangs one by its origin,
+/// method 7 lets the other turn about the vertical only (0x4751d0, 0x475430). A string literal (03 01 03 00 03, a u16 length and the text) names
 /// the sound.ini sample of its InitSound3D: heard when it is knocked, or all the while when
 /// its OnFramecall does anything (the barrel organ's). Only that much is read here.
 fn read_scripted(dir: &str) -> BTreeMap<String, ScriptPhysics> {
@@ -171,6 +212,7 @@ fn read_scripted(dir: &str) -> BTreeMap<String, ScriptPhysics> {
 		let mut pending_int: Option<i32> = None;
 		let mut physics: Option<(f32, f32, f32, bool)> = None;
 		let mut sound = String::new();
+		let (mut hangs, mut upright) = (false, false);
 		let mut k = e;
 		while k + 13 <= end {
 			if d[k..k + 5] == LIT {
@@ -191,6 +233,8 @@ fn read_scripted(dir: &str) -> BTreeMap<String, ScriptPhysics> {
 				if physics.is_none() && (d[k + 1] == 3 || d[k + 1] == 1) && pending.len() >= 3 {
 					physics = Some((pending[0], pending[1], pending[2], pending_int.unwrap_or(0) != 0));
 				}
+				hangs |= d[k + 1] == 5 && pending_int == Some(1);
+				upright |= d[k + 1] == 7;
 				pending.clear();
 				pending_int = None;
 			}
@@ -214,7 +258,11 @@ fn read_scripted(dir: &str) -> BTreeMap<String, ScriptPhysics> {
 			k += 1;
 		}
 		if let Some((mass, friction, elasticity, unmovable)) = physics {
-			out.insert(name, ScriptPhysics { mass, friction, elasticity, unmovable, sound, sound_loops: loops });
+			let sound_loops = loops;
+			out.insert(
+				name,
+				ScriptPhysics { mass, friction, elasticity, unmovable, sound, sound_loops, hangs, upright },
+			);
 		}
 		i = e + 1;
 	}
@@ -280,6 +328,56 @@ fn pair_mut<T>(v: &mut [T], i: usize, k: usize) -> (&mut T, &mut T) {
 	}
 }
 
+/// A car running into the low end of what hangs: the speed they met at, 0 if they do not.
+fn hit_hanging(l: &mut LooseObject, car: &mut Car, circles: &[[f32; 2]; 2], cr: f32, rot: &[f32; 3]) -> f32 {
+	let Some(s) = &mut l.hangs else { return 0.0 };
+	let length = -l.min[1];
+	let bottom = l.pos[1] - length * l.tilt.to_radians().cos();
+	if bottom > car.pos[1] + 15.0 || bottom + Swing::LOW < car.pos[1] {
+		return 0.0;
+	}
+	let at = [l.pos[0] + s.out[0].sin() * length, l.pos[2] + s.out[1].sin() * length];
+	let turn = rot[1] + l.yaw;
+	for c in circles {
+		let mut p = [c[0] - at[0], 0.0, c[1] - at[1]];
+		rotate(&mut p, -turn, 0.0, 1.0, 0.0);
+		let near = [p[0].clamp(s.min[0], s.max[0]), p[2].clamp(s.min[1], s.max[1])];
+		let mut n = [near[0] - p[0], 0.0, near[1] - p[2]];
+		let mut d = n[0].hypot(n[2]);
+		if d >= cr {
+			continue;
+		}
+		if d < 1e-3 {
+			// Right under its middle: the way the car goes.
+			n = [car.vel[0], 0.0, car.vel[2]];
+			rotate(&mut n, -turn, 0.0, 1.0, 0.0);
+			d = n[0].hypot(n[2]);
+			if d < 1e-3 {
+				continue;
+			}
+		}
+		n = [n[0] / d, 0.0, n[2] / d];
+		rotate(&mut n, turn, 0.0, 1.0, 0.0);
+		let arm = length / 10.0;
+		let rel = (s.rate[0] * arm - car.vel[0]) * n[0] + (s.rate[1] * arm - car.vel[2]) * n[2];
+		if rel >= 0.0 {
+			continue;
+		}
+		// At the end of its arm it weighs less than at its centre of mass.
+		let m = l.mass * Swing::CENTRE * Swing::CENTRE;
+		let j = -(1.0 + l.elasticity) * rel / (1.0 / car.spec.mass + 1.0 / m);
+		car.vel[0] -= j / car.spec.mass * n[0];
+		car.vel[2] -= j / car.spec.mass * n[2];
+		s.rate[0] += j / m / arm * n[0];
+		s.rate[1] += j / m / arm * n[2];
+		let off = near[0] * n[2] - near[1] * n[0];
+		l.spin += off.signum() * min(off.abs() / 50.0, 1.0) * min(j / m * 10.0, 180.0);
+		l.moving = true;
+		return -rel;
+	}
+	0.0
+}
+
 impl LooseObjects {
 	pub fn build(&mut self, track: &Track, meshes: &mut MeshCache, textures: &TextureManager, dir: &str) {
 		self.list.clear();
@@ -341,6 +439,8 @@ impl LooseObjects {
 					l.unmovable = sp.unmovable;
 					l.sound3d = sp.sound.clone();
 					l.sound3d_loops = sp.sound_loops;
+					l.upright = sp.upright;
+					l.hangs = sp.hangs.then(Swing::default);
 				}
 				_ => continue,
 			}
@@ -353,6 +453,8 @@ impl LooseObjects {
 			// Every part of the animation is drawn (see LooseObject::parts); the
 			// footprint, height and bounds cover all of them together.
 			let mut r2 = 0.0f32;
+			// A lamp post by its foot: its arm is over the cars.
+			let mut foot = 0.0f32;
 			l.min = [f32::MAX; 3];
 			l.max = [f32::MIN; 3];
 			for fr in f {
@@ -368,12 +470,28 @@ impl LooseObjects {
 					rotate(&mut p, o.rot[2], 0.0, 0.0, 1.0);
 					rotate(&mut p, o.rot[0], 1.0, 0.0, 0.0);
 					r2 = max(r2, p[0] * p[0] + p[2] * p[2]);
+					if p[1] < 15.0 {
+						foot = max(foot, p[0] * p[0] + p[2] * p[2]);
+					}
 					l.height = max(l.height, p[1]);
 				}
 				l.parts.push((mesh, textures.get(&fr.texture)));
 			}
 			if l.parts.is_empty() {
 				continue;
+			}
+			if l.hinged && foot > 0.0 {
+				r2 = foot;
+			}
+			if let Some(s) = &mut l.hangs {
+				(s.min, s.max) = ([f32::MAX; 2], [f32::MIN; 2]);
+				let low = l.min[1] + Swing::LOW + 1.0;
+				for v in l.parts.iter().flat_map(|(m, _)| &m.vertices).filter(|v| v.y < low) {
+					for (k, x) in [v.x, v.z].into_iter().enumerate() {
+						s.min[k] = min(s.min[k], x);
+						s.max[k] = max(s.max[k], x);
+					}
+				}
 			}
 			// A circle round a long thing (a fence) reaches past it: take a little less.
 			l.radius = max(2.0, r2.sqrt() * 0.8);
@@ -382,6 +500,35 @@ impl LooseObjects {
 			self.index.insert(oi, self.list.len());
 			self.list.push(l);
 		}
+	}
+
+	/// The unmovable ones (the trucks with a ramp, the containers) are solid by their own
+	/// shape: cars drive up the ramp and through.
+	pub fn add_unmovable(&self, world: &mut CollisionWorld, track: &Track) {
+		for l in self.list.iter().filter(|l| l.unmovable) {
+			let o = &track.objects[l.obj];
+			for (m, _) in &l.parts {
+				world.add_mesh(m, &o.pos, &o.rot, o.chunk);
+			}
+		}
+	}
+
+	/// How many lamp posts lie on the road.
+	pub fn down(&self) -> usize {
+		self.list.iter().filter(|l| l.hinged && l.tilt >= 90.0).count()
+	}
+
+	/// The lamp posts that lie on the road. They stay bodies there, which nothing takes away:
+	/// the wheels go over them.
+	pub fn poles(&self) -> Vec<Pole> {
+		(self.list.iter().filter(|l| l.hinged && l.tilt >= 90.0))
+			.map(|l| {
+				// The way it fell: its axis turns it from the upright.
+				let [x, z] = l.tilt_axis;
+				let to = [l.pos[0] - z * l.height, l.pos[1], l.pos[2] + x * l.height];
+				Pole { from: l.pos, to, thick: 2.0 * min(l.radius, 1.0) }
+			})
+			.collect()
 	}
 
 	/// Whether the track's object `o` (its index) is a loose one.
@@ -396,7 +543,7 @@ impl LooseObjects {
 
 	/// Pushes a car and the objects it touches apart, sharing out the speed they met at. The
 	/// hardest knock's speed (m/s, 0 if none) and object (its index in list).
-	pub fn hit(&mut self, car: &mut Car) -> (f32, Option<usize>) {
+	pub fn hit(&mut self, car: &mut Car, track: &Track) -> (f32, Option<usize>) {
 		let mut which = None;
 		let mut hardest = 0.0f32;
 		let fx = car.yaw.sin();
@@ -407,8 +554,16 @@ impl LooseObjects {
 			[[car.pos[0] + fx * fa, car.pos[2] + fz * fa], [car.pos[0] - fx * ra, car.pos[2] - fz * ra]];
 		let cr = max(car.spec.wheel_front[0], car.spec.wheel_rear[0]) + 3.5;
 		for (li, l) in self.list.iter_mut().enumerate() {
-			// Lying down, it is driven over.
-			if l.tilt > 60.0 || l.pos[1] + l.height < car.pos[1] || l.pos[1] > car.pos[1] + 15.0 {
+			if l.hangs.is_some() {
+				let v = hit_hanging(l, car, &circles, cr, &track.objects[l.obj].rot);
+				if v > hardest {
+					hardest = v;
+					which = Some(li);
+				}
+				continue;
+			}
+			// Lying down, it is driven over; the unmovable are the world's (add_unmovable).
+			if l.unmovable || l.tilt > 60.0 || l.pos[1] + l.height < car.pos[1] || l.pos[1] > car.pos[1] + 15.0 {
 				continue;
 			}
 			let dx0 = l.pos[0] - car.pos[0];
@@ -429,8 +584,8 @@ impl LooseObjects {
 				let nx = dx / d;
 				let nz = dz / d;
 				// The light ones are pushed away; the car is pushed off the heavy ones
-				// (and off the hinged and unmovable ones entirely).
-				let share = if l.hinged || l.unmovable { 0.0 } else { car.spec.mass / (car.spec.mass + l.mass) };
+				// (and off the hinged ones entirely).
+				let share = if l.hinged { 0.0 } else { car.spec.mass / (car.spec.mass + l.mass) };
 				l.pos[0] += nx * (r - d) * share;
 				l.pos[2] += nz * (r - d) * share;
 				car.pos[0] -= nx * (r - d) * (1.0 - share);
@@ -439,15 +594,8 @@ impl LooseObjects {
 				if rel >= 0.0 {
 					break;
 				}
-				// A lamp post gives way as it bends over: a lighter body against the car;
-				// an unmovable one an infinitely heavy body.
-				let m = if l.hinged {
-					300.0
-				} else if l.unmovable {
-					f32::INFINITY
-				} else {
-					l.mass
-				};
+				// A lamp post gives way as it bends over: a lighter body against the car.
+				let m = if l.hinged { 300.0 } else { l.mass };
 				let j = -(1.0 + l.elasticity) * rel / (1.0 / car.spec.mass + 1.0 / m);
 				car.vel[0] -= j / car.spec.mass * nx;
 				car.vel[2] -= j / car.spec.mass * nz;
@@ -461,14 +609,14 @@ impl LooseObjects {
 					l.spin += side * min(dv * 40.0, 720.0);
 				}
 				// Taller than wide and knocked hard enough, it topples away from the knock.
-				if if l.hinged { -rel > 4.0 } else { l.height > l.radius * 1.2 && dv > 1.0 } {
-					l.tilt_axis[0] = nz;
-					l.tilt_axis[1] = -nx;
+				if if l.hinged { -rel > 4.0 } else { !l.upright && l.height > l.radius * 1.2 && dv > 1.0 } {
+					// Already falling, it goes on the way it was.
+					if l.tilt == 0.0 {
+						l.tilt_axis = [nz, -nx];
+					}
 					l.tilt_rate = max(l.tilt_rate, min(dv * 30.0, 400.0) + (if l.hinged { 40.0 } else { 0.0 }));
 				}
-				if !l.unmovable {
-					l.moving = true;
-				}
+				l.moving = true;
 				if -rel > hardest {
 					hardest = -rel;
 					which = Some(li);
@@ -485,6 +633,23 @@ impl LooseObjects {
 			if !l.moving {
 				continue;
 			}
+			if let Some(s) = &mut l.hangs {
+				s.update(dt, -l.min[1] / 10.0);
+				let out = s.out[0].hypot(s.out[1]);
+				l.tilt = out.to_degrees();
+				if out > 1e-6 {
+					l.tilt_axis = [-s.out[1] / out, s.out[0] / out];
+				}
+				l.spin *= max(0.0, 1.0 - 0.6 * dt);
+				l.yaw += l.spin * dt;
+				if s.still() && l.spin.abs() < 1.0 {
+					(s.out, s.rate) = ([0.0; 2], [0.0; 2]);
+					(l.tilt, l.spin) = (0.0, 0.0);
+					l.moving = false;
+					l.burst = false;
+				}
+				continue;
+			}
 			if l.tilt_rate > 0.0 {
 				// Falling over gathers speed until it lies.
 				l.tilt_rate += 300.0 * dt;
@@ -496,14 +661,9 @@ impl LooseObjects {
 				}
 			}
 			if !l.hinged {
-				// 0x4545a0: a light obstacle (21) loses 5% of its speed a frame.
-				if track.objects[l.obj].r#type == 21 {
-					let k = 0.95f32.powf(dt * 30.0);
-					for v in l.vel.iter_mut() {
-						*v *= k;
-					}
-					l.spin *= k;
-				}
+				// 0x4545a0 and 0x453600 take 5 and 10% a frame off the speed of a light obstacle
+				// (21) and a parked car (10), but only off the object's copy of it, which the
+				// physics writes anew every frame (0x4aa2bf) and never reads.
 				l.vel[1] -= g * dt;
 				for k in 0..3 {
 					l.pos[k] += l.vel[k] * 10.0 * dt;
@@ -549,7 +709,12 @@ impl LooseObjects {
 						}
 					}
 				}
-				if on_ground {
+				if on_ground && l.upright {
+					// No friction at all: only Ipion's damping, 0.05 and 0.6 (0x4a9130).
+					l.vel[0] *= 1.0 - 0.05 * dt;
+					l.vel[2] *= 1.0 - 0.05 * dt;
+					l.spin *= max(0.0, 1.0 - 0.6 * dt);
+				} else if on_ground {
 					let sp = (l.vel[0] * l.vel[0] + l.vel[2] * l.vel[2]).sqrt();
 					let stop = max(l.friction, 0.3) * g * dt;
 					let k = if sp > stop { (sp - stop) / sp } else { 0.0 };
@@ -583,7 +748,7 @@ impl LooseObjects {
 		for i in 0..self.list.len() {
 			{
 				let a = &self.list[i];
-				if !a.moving || a.hinged || a.tilt > 60.0 {
+				if !a.moving || a.hinged || a.hangs.is_some() || a.tilt > 60.0 {
 					continue;
 				}
 			}
@@ -592,7 +757,12 @@ impl LooseObjects {
 					continue;
 				}
 				let (a, b) = pair_mut(&mut self.list, i, k);
-				if b.tilt > 60.0 || a.pos[1] > b.pos[1] + b.height || b.pos[1] > a.pos[1] + a.height {
+				if b.unmovable
+					|| b.hangs.is_some()
+					|| b.tilt > 60.0
+					|| a.pos[1] > b.pos[1] + b.height
+					|| b.pos[1] > a.pos[1] + a.height
+				{
 					continue;
 				}
 				let dx = b.pos[0] - a.pos[0];
@@ -612,7 +782,7 @@ impl LooseObjects {
 				let d = d2.sqrt();
 				let nx = dx / d;
 				let nz = dz / d;
-				let share = if b.hinged || b.unmovable { 0.0 } else { a.mass / (a.mass + b.mass) };
+				let share = if b.hinged { 0.0 } else { a.mass / (a.mass + b.mass) };
 				b.pos[0] += nx * (r - d) * share;
 				b.pos[2] += nz * (r - d) * share;
 				a.pos[0] -= nx * (r - d) * (1.0 - share);
@@ -621,13 +791,7 @@ impl LooseObjects {
 				if rel >= 0.0 {
 					continue;
 				}
-				let mb = if b.hinged {
-					300.0
-				} else if b.unmovable {
-					f32::INFINITY
-				} else {
-					b.mass
-				};
+				let mb = if b.hinged { 300.0 } else { b.mass };
 				let e = min(a.elasticity, b.elasticity);
 				let j = -(1.0 + e) * rel / (1.0 / a.mass + 1.0 / mb);
 				a.vel[0] -= j / a.mass * nx;
@@ -639,41 +803,16 @@ impl LooseObjects {
 					let side = if (a.vel[0] * nz - a.vel[2] * nx) >= 0.0 { 1.0 } else { -1.0 };
 					b.spin += side * min(dv * 40.0, 720.0);
 				}
-				if if b.hinged { -rel > 4.0 } else { b.height > b.radius * 1.2 && dv > 1.0 } {
-					b.tilt_axis[0] = nz;
-					b.tilt_axis[1] = -nx;
+				if if b.hinged { -rel > 4.0 } else { !b.upright && b.height > b.radius * 1.2 && dv > 1.0 } {
+					if b.tilt == 0.0 {
+						b.tilt_axis = [nz, -nx];
+					}
 					b.tilt_rate = max(b.tilt_rate, min(dv * 30.0, 400.0) + (if b.hinged { 40.0 } else { 0.0 }));
 				}
 				if !b.unmovable {
 					b.moving = true;
 				}
 			}
-		}
-	}
-
-	/// OnRevive: the ones knocked about, back in their places once out of sight (their
-	/// chunk at least `away` from the player's, of n).
-	pub fn revive(&mut self, player_chunk: i32, n: i32, away: i32, track: &Track) {
-		for l in self.list.iter_mut() {
-			let o = &track.objects[l.obj];
-			let knocked = l.moving || l.tilt > 0.0 || l.yaw != 0.0 || l.pos[0] != o.pos[0] || l.pos[2] != o.pos[2];
-			if !knocked || n <= 0 {
-				continue;
-			}
-			let d = ((o.chunk - player_chunk) % n + n) % n;
-			if d < away || d > n - away {
-				continue;
-			}
-			l.pos = o.pos;
-			l.vel = [0.0; 3];
-			l.yaw = 0.0;
-			l.spin = 0.0;
-			l.tilt = 0.0;
-			l.tilt_rate = 0.0;
-			l.moving = false;
-			l.burst = false;
-			l.fell = false;
-			l.chunk = o.chunk;
 		}
 	}
 
@@ -707,10 +846,93 @@ impl LooseObjects {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::engine::mesh::MeshVertex;
+	use crate::engine::road::Road;
 	use crate::game::car::{CarInput, CarSpec};
 	use crate::game::track::TrackObject;
 	use crate::res::archive::NamedArchive;
 	use std::fmt::Write;
+
+	fn alone(l: LooseObject) -> (LooseObjects, Track) {
+		let track = Track { objects: vec![TrackObject::default()], ..Default::default() };
+		(LooseObjects { list: vec![l], ..Default::default() }, track)
+	}
+
+	/// The container on its cable: it swings out as a car runs into it, and back to rest.
+	#[test]
+	fn what_hangs_swings() {
+		let swing = Swing { min: [-50.0, -20.0], max: [50.0, 20.0], ..Default::default() };
+		let (mut loose, track) = alone(LooseObject {
+			mass: 400.0,
+			elasticity: 0.0,
+			pos: [0.0, 190.0, 0.0],
+			min: [-50.0, -189.6, -20.0],
+			max: [50.0, 0.0, 20.0],
+			hangs: Some(swing),
+			..Default::default()
+		});
+		let world = CollisionWorld::default();
+		let mut car = Car { pos: [30.0, 0.0, -100.0], vel: [0.0, 0.0, 20.0], ..Default::default() };
+		assert_eq!(loose.hit(&mut car, &track).0, 0.0);
+		car.pos[2] = -40.0;
+		let (v, which) = loose.hit(&mut car, &track);
+		assert!(v > 19.0 && which == Some(0), "{v}");
+		assert!(car.vel[2] > 5.0 && car.vel[2] < 19.0, "{}", car.vel[2]);
+		loose.update(0.01, &world, &track);
+		assert!(loose.list[0].hangs.unwrap().out[1] > 0.0 && loose.list[0].tilt > 0.0);
+		let mut most = 0.0f32;
+		for _ in 0..6000 {
+			loose.update(0.01, &world, &track);
+			most = most.max(loose.list[0].tilt);
+		}
+		assert!(most > 5.0 && most < 90.0, "{most}");
+		assert!(!loose.list[0].moving && loose.list[0].tilt == 0.0);
+		assert_eq!(loose.list[0].pos, [0.0, 190.0, 0.0]);
+	}
+
+	/// A lamp post knocked over lies across the road, and the wheels go over it.
+	#[test]
+	fn a_fallen_post_is_a_bump() {
+		let (mut loose, track) =
+			alone(LooseObject { mass: 2000.0, radius: 1.2, height: 73.0, hinged: true, ..Default::default() });
+		let mut world = CollisionWorld::default();
+		let mut road = Road::default();
+		road.chunks.push(Default::default());
+		world.build(&road);
+		let v = |x: f32, z: f32| MeshVertex { x, z, ..Default::default() };
+		let ground = Mesh {
+			vertices: vec![v(-500.0, -500.0), v(500.0, -500.0), v(500.0, 500.0), v(-500.0, 500.0)],
+			indices: vec![0, 1, 2, 0, 2, 3],
+			..Default::default()
+		};
+		world.add_mesh(&ground, &[0.0; 3], &[0.0; 3], 0);
+		let mut car = Car { pos: [0.0, 0.0, -25.0], vel: [0.0, 0.0, 20.0], ..Default::default() };
+		assert!(loose.hit(&mut car, &track).0 > 0.0);
+		assert!(loose.poles().is_empty());
+		for _ in 0..300 {
+			loose.update(0.01, &world, &track);
+		}
+		world.poles = loose.poles();
+		assert_eq!(world.poles.len(), 1);
+		let y = |x: f32, z: f32, top: f32| world.ground(x, z, top, 0).map(|g| g.y);
+		assert!((y(0.0, 40.0, 5.0).unwrap() - 2.0).abs() < 0.01, "{:?}", world.poles);
+		assert_eq!(y(3.0, 40.0, 5.0), Some(0.0));
+		assert_eq!(y(0.0, 80.0, 5.0), Some(0.0));
+		// Not from under it.
+		assert_eq!(y(0.0, 40.0, 1.0), Some(0.0));
+	}
+
+	/// The skip container turns about the vertical only, however tall it is.
+	#[test]
+	fn an_upright_one_never_topples() {
+		for upright in [true, false] {
+			let (mut loose, track) =
+				alone(LooseObject { mass: 50.0, radius: 11.8, height: 20.4, upright, ..Default::default() });
+			let mut car = Car { pos: [0.0, 0.0, -30.0], vel: [0.0, 0.0, 15.0], ..Default::default() };
+			assert!(loose.hit(&mut car, &track).0 > 0.0);
+			assert_eq!(loose.list[0].tilt_rate == 0.0, upright);
+		}
+	}
 
 	fn b(f: f32) -> String {
 		format!("{:08x}", f.to_bits())
@@ -850,9 +1072,8 @@ mod tests {
 				writeln!(out, "axes {}", fields.join(" ")).unwrap();
 			}
 			if loose_mode {
-				let (v, w) = loose.hit(&mut car);
+				let (v, w) = loose.hit(&mut car, &track);
 				loose.update(dt, &world, &track);
-				loose.revive(car.chunk, n, 30, &track);
 				writeln!(out, "hit {} {}", b(v), w.map_or(-1, |w| w as i32)).unwrap();
 				if i % 20 == 0 {
 					for (k, l) in loose.list.iter().enumerate() {
@@ -897,9 +1118,8 @@ mod tests {
 		}
 	}
 
-	/// The traces' FNV-1a hashes (updated for the stronger engine tune: 7.5 m/s^2 plain,
-	/// 12.5 turbo; for ground contact along the ground normal instead of the y axis; and
-	/// for the VDYNS-based drive/brake/grip/shift constants).
+	/// The traces' FNV-1a hashes: what the port does now, to catch changes, not the
+	/// original's traces. Set them anew after a wanted change to the car or the objects.
 	/// A2_XCHECK_DIR: where to write the traces, to compare them line by line.
 	#[test]
 	fn drives_and_knocks_on_stage_0() {
@@ -907,7 +1127,7 @@ mod tests {
 			return;
 		}
 		for (loose_mode, file, hash) in
-			[(false, "car_rust.txt", 0xc3abfbb8884669dau64), (true, "loose_rust.txt", 0xff5c9d56d303e08d)]
+			[(false, "car_rust.txt", 0xba8321b99cd6450au64), (true, "loose_rust.txt", 0xe70622d03982743b)]
 		{
 			let t = trace(loose_mode);
 			if let Ok(dir) = std::env::var("A2_XCHECK_DIR") {

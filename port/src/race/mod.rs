@@ -1,3 +1,4 @@
+pub mod camera;
 pub mod communicator;
 pub mod effects;
 pub mod race;

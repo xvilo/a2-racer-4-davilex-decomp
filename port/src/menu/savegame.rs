@@ -115,25 +115,26 @@ pub struct SaveGame {
 	pub track_to_drive: i32,
 }
 
+/// What static.ini [DEFAULTSETTINGS] leaves out (0x4a6de4, 0x4a6b3c).
 impl Default for SaveGame {
 	fn default() -> Self {
 		Self {
 			name: String::new(),
 			portrait_char: 0,
 			difficulty: 1,
-			resolution: 3,
-			fx_volume: 50,
-			music_volume: 50,
+			resolution: 1,
+			fx_volume: 100,
+			music_volume: 100,
 			voices_volume: 100,
 			flags: [1, 1, 1, 1, 1, 1, 0, 0],
 			gamma: 0,
-			texture_memory: 2,
+			texture_memory: 1,
 			driver: 0,
-			render_focus: 1,
-			keys: [38, 40, 37, 39, 17, 18, 32],
+			render_focus: 0,
+			keys: [1; 7],
 			control_type: 0,
-			joy_sensitivity: 50,
-			wheel_sensitivity: 50,
+			joy_sensitivity: 1,
+			wheel_sensitivity: 1,
 			tour_char: 0,
 			tour_track: 0,
 			chars: Vec::new(),
@@ -191,6 +192,20 @@ impl SaveGame {
 		self.joy_sensitivity = ini.get_int(s, "JOYSENSITIVITY", self.joy_sensitivity);
 		self.wheel_sensitivity = ini.get_int(s, "WHEELSENSITIVITY", self.wheel_sensitivity);
 		self.chars = vec![CharResult::default(); tour_chars.max(0) as usize];
+	}
+
+	/// ... and what the installation chose: Raser.ini [PROGRAM] RESOLUTION
+	/// (TSaveGame.ReadInstalledResolution) and game.ini's CUSTOM_TEXTURE_MEMORY
+	/// (TData.ReadTextureMemory, 0x480ae4).
+	pub fn installed(&mut self, raser: &IniFile, game: &IniFile) {
+		if raser.has("PROGRAM", "RESOLUTION") {
+			self.resolution = raser.get_int("PROGRAM", "RESOLUTION", self.resolution);
+		}
+		self.texture_memory = match game.get_int("GFX OPTIONS", "CUSTOM_TEXTURE_MEMORY", 0) {
+			0x200000 => 0,
+			0x1000000 => 2,
+			_ => 1,
+		};
 	}
 
 	pub fn load(&mut self, path: &str, tour_chars: i32) -> bool {
@@ -428,6 +443,29 @@ mod tests {
 		fs::write(players.path(2), &bytes[..bytes.len() - 1]).unwrap();
 		assert!(!short.load(&players.path(2), 5));
 		fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
+	fn defaults_come_from_the_inis() {
+		let mut ini = IniFile::default();
+		let mut s = sample();
+		s.defaults(&ini, 5);
+		assert_eq!((s.difficulty, s.resolution, s.fx_volume, s.music_volume, s.voices_volume), (1, 1, 100, 100, 100));
+		assert_eq!(s.flags, [1, 1, 1, 1, 1, 1, 0, 0]);
+		assert_eq!((s.gamma, s.render_focus, s.driver, s.control_type), (0, 0, 0, 0));
+		assert_eq!(s.chars.len(), 5);
+		ini.set_int("DEFAULTSETTINGS", "UP", 87);
+		ini.set_int("DEFAULTSETTINGS", "FXVOLUME", 40);
+		s.defaults(&ini, 5);
+		assert_eq!((s.keys[0], s.fx_volume), (87, 40));
+
+		let (mut raser, mut game) = (IniFile::default(), IniFile::default());
+		s.installed(&raser, &game);
+		assert_eq!((s.resolution, s.texture_memory), (1, 1));
+		raser.set_int("PROGRAM", "RESOLUTION", 4);
+		game.set_int("GFX OPTIONS", "CUSTOM_TEXTURE_MEMORY", 0x1000000);
+		s.installed(&raser, &game);
+		assert_eq!((s.resolution, s.texture_memory), (4, 2));
 	}
 
 	#[test]

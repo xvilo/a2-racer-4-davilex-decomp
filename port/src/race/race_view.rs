@@ -8,6 +8,7 @@ use crate::engine::texture::TextureManager;
 use crate::game::track::{MeshCache, Track};
 use crate::platform::gl::*;
 use crate::platform::sys::*;
+use crate::race::camera;
 use crate::res::archive::NamedArchive;
 
 const PI: f32 = 3.14159265;
@@ -88,10 +89,12 @@ pub fn race_view(data_dir: &str, rcs: &Rc<NamedArchive>, stage: i32, league: i32
 		let target = [ahead[0], ahead[1] + 20.0, ahead[2]];
 
 		let Some((w, h)) = sys_gl_begin_frame() else { break };
-		gl_perspective(60.0 * PI / 180.0, w as f32 / h as f32, 4.0, 30000.0);
+		let aspect = w as f32 / h as f32;
+		gl_perspective(camera::vertical_fov(camera::FOV, aspect), aspect, camera::near_plane(camera::FOV), camera::FAR);
 		glEnable(GL_DEPTH_TEST);
 		glDepthFunc(GL_LEQUAL);
-		glDisable(GL_CULL_FACE);
+		glEnable(GL_CULL_FACE);
+		glFrontFace(GL_CW);
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE as GLint);
 		gl_look_at(&eye, &target);
 		// The sky around the camera, behind everything.

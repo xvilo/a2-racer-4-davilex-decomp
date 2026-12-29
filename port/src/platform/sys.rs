@@ -24,6 +24,10 @@ pub const KEY_UP: i32 = 0x100;
 pub const KEY_DOWN: i32 = 0x101;
 pub const KEY_LEFT: i32 = 0x102;
 pub const KEY_RIGHT: i32 = 0x103;
+pub const KEY_PAGE_UP: i32 = 0x104;
+pub const KEY_PAGE_DOWN: i32 = 0x105;
+pub const KEY_END: i32 = 0x106;
+pub const KEY_HOME: i32 = 0x107;
 
 #[derive(Default, Clone)]
 pub struct SysInput {
@@ -103,6 +107,7 @@ struct State {
 	script_lines: Vec<String>,
 	script_pos: usize,
 	script_resume: u32,
+	script_text: String,
 	screenshot_fn: Option<SysScreenshotFn>,
 	/// held for keyispressed
 	fake_key: u32,
@@ -129,6 +134,7 @@ thread_local! {
 		script_lines: Vec::new(),
 		script_pos: 0,
 		script_resume: 0,
+		script_text: String::new(),
 		screenshot_fn: None,
 		fake_key: SCANCODE_UNKNOWN,
 		fake_key_until: 0,
@@ -176,7 +182,8 @@ pub fn sys_set_screenshot(f: SysScreenshotFn) {
 //   wait <ms>         pause the script
 //   hold <name> <ms>  hold a key down for a while (for keyispressed)
 //   key <name>        press and release a key (enter, escape, up, down, left, right,
-//                     tab, space, backspace, f1..f12, or a letter/digit)
+//                     tab, space, backspace, pageup, pagedown, end, home, f1..f12,
+//                     or a letter/digit)
 //   text <string>     type text
 //   click <x> <y>     left click at an 800x600 position
 //   shot <file.png>   save the screen
@@ -207,6 +214,10 @@ fn key_by_name(n: &str) -> SDL_Keycode {
 		("tab", SDLK_TAB),
 		("space", SDLK_SPACE),
 		("backspace", SDLK_BACKSPACE),
+		("pageup", SDLK_PAGEUP),
+		("pagedown", SDLK_PAGEDOWN),
+		("end", SDLK_END),
+		("home", SDLK_HOME),
 	];
 	if let Some((_, k)) = keys.iter().find(|(name, _)| *name == n) {
 		return *k as SDL_Keycode;
@@ -266,14 +277,8 @@ fn run_script(s: &mut State) -> Option<(SysScreenshotFn, String)> {
 			s.script_resume = ticks() + 50;
 			break;
 		} else if let Some(text) = cmd.strip_prefix("text ") {
-			// SAFETY: filling a zeroed text event (NUL-terminated, within its 32 bytes).
-			unsafe {
-				e.type_ = SDL_EventType::SDL_TEXTINPUT as u32;
-				for (i, b) in text.bytes().take(31).enumerate() {
-					e.text.text[i] = b as libc_char;
-				}
-				SDL_PushEvent(&mut e);
-			}
+			// Not as an SDL event: sdl2-compat crashes on a pushed SDL_TEXTINPUT.
+			s.script_text.push_str(text);
 		} else if let Some(rest) = cmd.strip_prefix("click ") {
 			let mut it = rest.split_whitespace().map(crate::xvga::inifile::atoi);
 			let x = it.next().unwrap_or(0);
@@ -310,9 +315,6 @@ fn run_script(s: &mut State) -> Option<(SysScreenshotFn, String)> {
 	}
 	None
 }
-
-#[allow(non_camel_case_types)]
-type libc_char = std::ffi::c_char;
 
 pub fn sys_init(title: &str, opt: &SysOptions) -> bool {
 	with(|s| {
@@ -363,7 +365,8 @@ pub fn sys_init(title: &str, opt: &SysOptions) -> bool {
 			}
 			SDL_StopTextInput(); // only while an edit box is open
 			if !s.gl_context.is_null() {
-				SDL_GL_SetSwapInterval(1);
+				// Testing: A2_FAST doesn't wait for the screen (see the race).
+				SDL_GL_SetSwapInterval(if std::env::var_os("A2_FAST").is_some() { 0 } else { 1 });
 				let mut depth = 0;
 				SDL_GL_GetAttribute(SDL_GL_DEPTH_SIZE, &mut depth);
 				if depth < 16 {
@@ -609,6 +612,10 @@ fn map_key(k: SDL_Keycode) -> i32 {
 		k if k == SDLK_DOWN as i32 => KEY_DOWN,
 		k if k == SDLK_LEFT as i32 => KEY_LEFT,
 		k if k == SDLK_RIGHT as i32 => KEY_RIGHT,
+		k if k == SDLK_PAGEUP as i32 => KEY_PAGE_UP,
+		k if k == SDLK_PAGEDOWN as i32 => KEY_PAGE_DOWN,
+		k if k == SDLK_END as i32 => KEY_END,
+		k if k == SDLK_HOME as i32 => KEY_HOME,
 		k if k > 0 && k < 128 => k,
 		_ => KEY_NONE,
 	}
@@ -628,6 +635,7 @@ pub fn sys_poll(input: &mut SysInput) {
 		f(&path);
 	}
 	with(|s| {
+		input.text.push_str(&std::mem::take(&mut s.script_text));
 		let mut e = zeroed_event();
 		// SAFETY: reading the union member that matches the event's type.
 		unsafe {

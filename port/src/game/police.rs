@@ -4,14 +4,13 @@
 //!               [Cop Tactics] n = action, seconds, action, seconds, ...: BESIDE (alongside
 //!               the target), INTO (ramming it), FRONT (getting ahead and staying there),
 //!               MEGAPHONE (alongside, calling out), HANDBRAKE (ahead, braking hard across
-//!               its way); [Track <n> Tactics] Default/Cop2/Cop3/Supercop = the tactics
-//!               each kind may pick there
-//!   intel.ini   [GENERAL] StopSpeed (km/h: a target this slow with a cop beside is
-//!               caught), ChaseTimeEasy/Hard (s), GiveUpDist (chunks behind),
+//!               its way), SIGN, PUSHING, STATUS; [Track <n> Tactics] Default/Cop2/Cop3/
+//!               Supercop = the tactics each kind may pick there
+//!   intel.ini   [GENERAL] ChaseTimeEasy/Hard (s), GiveUpDist (chunks behind),
 //!               CopsPerPlayerEasy/Hard, CopsPerRacer
 //!
-//! The player is let off with a warning twice ("EERSTE", "LAATSTE WAARSCHUWING"), and
-//! arrested the third time; a computer racer at once.
+//! StopSpeed and the warnings ("EERSTE", "LAATSTE WAARSCHUWING") go unused: the original
+//! has the code for an arrest (STATE_INIT_ARREST, 5) but no way into that state.
 
 use std::collections::BTreeMap;
 
@@ -26,6 +25,10 @@ pub enum CopAction {
 	FRONT,
 	MEGAPHONE,
 	HANDBRAKE,
+	SIGN,
+	ROAD_BLOCK,
+	PUSHING,
+	STATUS,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -38,7 +41,6 @@ pub struct PoliceRules {
 	pub tactics: Vec<CopTactic>,
 	/// kind (lower case) -> tactics
 	pub track_tactics: BTreeMap<String, Vec<i32>>,
-	pub stop_speed: f32,
 	pub chase_time: f32,
 	pub give_up_chunks: i32,
 	pub cops_per_player: i32,
@@ -52,7 +54,6 @@ impl Default for PoliceRules {
 		PoliceRules {
 			tactics: Vec::new(),
 			track_tactics: BTreeMap::new(),
-			stop_speed: 7.0,
 			chase_time: 120.0,
 			give_up_chunks: 20,
 			cops_per_player: 4,
@@ -73,6 +74,10 @@ fn action_named(name: &str) -> Option<CopAction> {
 		"FRONT" => Some(CopAction::FRONT),
 		"MEGAPHONE" => Some(CopAction::MEGAPHONE),
 		"HANDBRAKE" => Some(CopAction::HANDBRAKE),
+		"SIGN" => Some(CopAction::SIGN),
+		"ROAD_BLOCK" => Some(CopAction::ROAD_BLOCK),
+		"PUSHING" => Some(CopAction::PUSHING),
+		"STATUS" => Some(CopAction::STATUS),
 		_ => None,
 	}
 }
@@ -111,8 +116,8 @@ impl PoliceRules {
 		}
 		p = find_file_ci(dir, "intel.ini");
 		if !p.is_empty() && intel.load(&p) {
-			let hard = difficulty >= 2;
-			self.stop_speed = intel.get_int("GENERAL", "StopSpeed", 7) as f32;
+			// FUN_0040d6f0: Easy on the easy difficulty only.
+			let hard = difficulty >= 1;
 			self.chase_time =
 				intel.get_int("GENERAL", if hard { "ChaseTimeHard" } else { "ChaseTimeEasy" }, 120) as f32;
 			self.give_up_chunks = intel.get_int("GENERAL", "GiveUpDist", 20);
@@ -128,10 +133,37 @@ impl PoliceRules {
 		}
 	}
 
+	/// The most a zone's trigger (4, 5, 6, 8) lets a racer drive, m/s: a quarter of the
+	/// number in intel.ini (Gm_ini.cpp).
+	pub fn zone_limit(&self, trigger: i32) -> Option<f32> {
+		let i = match trigger {
+			4 => 0,
+			5 => 1,
+			6 => 2,
+			8 => 3,
+			_ => return None,
+		};
+		Some(self.zones[i] * 0.25)
+	}
+
 	/// The tactics a kind of cop (its CAR_CFG.INI name) may use on this stage.
 	pub fn for_kind(&self, kind: &str) -> &[i32] {
 		self.track_tactics.get(&lower(kind)).or_else(|| self.track_tactics.get("default")).map_or(&[], |v| v.as_slice())
 	}
+}
+
+/// FUN_0040e340: the speed zone a chunk is in: the last zone trigger on the way there from
+/// the start of the road (back: from its end, for the cars going against the race); 8 if
+/// there is none. triggers: each chunk's two.
+pub fn zone_at(triggers: &[[i32; 2]], chunk: i32, back: bool) -> i32 {
+	let mut c = chunk;
+	while c >= 0 && (c as usize) < triggers.len() {
+		if let Some(&t) = triggers[c as usize].iter().find(|t| matches!(t, 4 | 5 | 6 | 8)) {
+			return t;
+		}
+		c += if back { 1 } else { -1 };
+	}
+	8
 }
 
 /// A chasing cop's place in its tactic.
@@ -139,15 +171,15 @@ impl PoliceRules {
 pub struct CopPlan {
 	pub tactic: i32,
 	pub step: usize,
-	pub left: f32,
-	/// which side of the target it goes, -1 left, 1 right
-	pub side: i32,
-	pub step_started: bool,
+	/// How long it has been doing the step's action.
+	pub time: f32,
+	/// The tactic is over: it gives up.
+	pub over: bool,
 }
 
 impl Default for CopPlan {
 	fn default() -> Self {
-		CopPlan { tactic: -1, step: 0, left: 0.0, side: 1, step_started: false }
+		CopPlan { tactic: -1, step: 0, time: 0.0, over: false }
 	}
 }
 
@@ -156,7 +188,7 @@ impl CopPlan {
 	/// list the rest (ai_cops.cpp FUN_00407730: rand % 100 < 75).
 	pub fn begin(&mut self, rules: &PoliceRules, choice: &[i32], rnd: &mut u32) {
 		*rnd = rnd.wrapping_mul(1103515245).wrapping_add(12345);
-		let want_kind = *rnd % 100 < 75;
+		let want_kind = (*rnd >> 16) % 100 < 75;
 		let default = rules.for_kind("default");
 		let list = if want_kind && !choice.is_empty() {
 			choice
@@ -168,31 +200,34 @@ impl CopPlan {
 		*rnd = rnd.wrapping_mul(1103515245).wrapping_add(12345);
 		self.tactic = if list.is_empty() { -1 } else { list[(*rnd >> 16) as usize % list.len()] };
 		self.step = 0;
-		self.left = if self.tactic >= 0 { rules.tactics[self.tactic as usize].steps[0].1 } else { 0.0 };
-		self.side = if (*rnd >> 20) & 1 != 0 { 1 } else { -1 };
-		self.step_started = false;
+		self.time = 0.0;
+		self.over = false;
 	}
 
-	/// The action now; moves on as the steps run out (a new tactic after the last).
-	pub fn action(&mut self, rules: &PoliceRules, choice: &[i32], dt: f32, rnd: &mut u32) -> CopAction {
-		if self.tactic < 0 {
-			return CopAction::INTO;
+	/// The action now.
+	pub fn action(&self, rules: &PoliceRules) -> CopAction {
+		match rules.tactics.get(self.tactic.max(0) as usize) {
+			Some(t) if self.tactic >= 0 => t.steps[self.step.min(t.steps.len() - 1)].0,
+			_ => CopAction::INTO,
 		}
-		self.left -= dt;
-		if self.left <= 0.0 {
-			let t = &rules.tactics[self.tactic as usize];
-			self.step += 1;
-			if self.step >= t.steps.len() {
-				self.begin(rules, choice, rnd);
+	}
+
+	/// FUN_00405430: a step's time runs only while the cop is in place doing it; after the
+	/// last step the cop gives up.
+	pub fn advance(&mut self, rules: &PoliceRules, doing: bool, dt: f32) {
+		if self.tactic < 0 || self.over || !doing {
+			return;
+		}
+		self.time += dt;
+		let steps = &rules.tactics[self.tactic as usize].steps;
+		if self.time > steps[self.step].1 {
+			self.time = 0.0;
+			if self.step + 1 >= steps.len() {
+				self.over = true;
 			} else {
-				self.left = t.steps[self.step].1;
-				self.step_started = false;
-			}
-			if self.tactic < 0 {
-				return CopAction::INTO;
+				self.step += 1;
 			}
 		}
-		rules.tactics[self.tactic as usize].steps[self.step].0
 	}
 }
 
@@ -219,9 +254,10 @@ mod tests {
 		if !choice.is_empty() {
 			// 75% the kind's list, else the Default list.
 			assert!(choice.contains(&plan.tactic) || rules.for_kind("default").contains(&plan.tactic));
-			for _ in 0..1000 {
-				plan.action(&rules, &choice, 0.1, &mut rnd);
+			for _ in 0..100000 {
+				plan.advance(&rules, true, 0.1);
 			}
+			assert!(plan.over);
 		}
 	}
 
@@ -232,6 +268,37 @@ mod tests {
 		let mut rnd = 0u32;
 		plan.begin(&rules, rules.for_kind("x"), &mut rnd);
 		assert_eq!(plan.tactic, -1);
-		assert_eq!(plan.action(&rules, &[], 1.0, &mut rnd), CopAction::INTO);
+		assert_eq!(plan.action(&rules), CopAction::INTO);
+	}
+
+	#[test]
+	fn tactic_runs_while_in_place() {
+		let steps = vec![(CopAction::BESIDE, 2.0), (CopAction::MEGAPHONE, 1.0)];
+		let rules = PoliceRules { tactics: vec![CopTactic { steps }], ..Default::default() };
+		let mut plan = CopPlan::default();
+		plan.begin(&rules, &[0], &mut 1);
+		assert_eq!(plan.tactic, 0);
+		for _ in 0..100 {
+			plan.advance(&rules, false, 1.0);
+		}
+		assert_eq!(plan.action(&rules), CopAction::BESIDE);
+		plan.advance(&rules, true, 2.5);
+		assert_eq!(plan.action(&rules), CopAction::MEGAPHONE);
+		assert!(!plan.over);
+		plan.advance(&rules, true, 1.5);
+		assert!(plan.over);
+	}
+
+	#[test]
+	fn zones() {
+		let rules = PoliceRules::default();
+		assert_eq!(rules.zone_limit(4), Some(12.5));
+		assert_eq!(rules.zone_limit(7), None);
+		let t = [[0, 0], [4, 0], [0, 7], [0, 5], [0, 0]];
+		assert_eq!(zone_at(&t, 0, false), 8);
+		assert_eq!(zone_at(&t, 2, false), 4);
+		assert_eq!(zone_at(&t, 4, false), 5);
+		assert_eq!(zone_at(&t, 2, true), 5);
+		assert_eq!(zone_at(&t, 4, true), 8);
 	}
 }
