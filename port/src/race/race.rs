@@ -8,20 +8,24 @@ use std::rc::Rc;
 use crate::audio::race_sound::RaceSound;
 use crate::engine::collision::CollisionWorld;
 use crate::engine::mesh::Mesh;
-use crate::engine::overlay::Overlay;
-use crate::engine::render::{Renderer, gl_look_at, gl_mult_world, gl_perspective, gl_rotate};
+use crate::engine::overlay::{Overlay, UNIT};
+use crate::engine::render::{Renderer, gl_look_at_up, gl_mult_world, gl_perspective, gl_rotate};
 use crate::engine::texture::TextureManager;
-use crate::game::ai_driver::{AiDriver, AiObstacle, skill_factor};
-use crate::game::car::{Car, CarInput, CarSpec};
+use crate::game::ai_driver::{
+	AiCar, AiDriver, CatchUp, Hunt, LaneDir, Opponent, SteerLaw, SupercopLaw, angle_to, chunk_diff, place_mode,
+	traffic_flag, traffic_zone_speed,
+};
+use crate::game::car::{self, Car, CarInput, CarSpec, Suspension, UNITS};
 use crate::game::language::*;
 use crate::game::loose_objects::LooseObjects;
 use crate::game::paths::{Path, load_paths};
-use crate::game::police::{CopAction, CopPlan, PoliceRules};
+use crate::game::police::{CopAction, CopPlan, PoliceRules, zone_at};
 use crate::game::race_rules::RaceRules;
-use crate::game::track::{AnimFrame, MeshCache, Track};
+use crate::game::track::{AnimFrame, DriveNode, MeshCache, Track};
 use crate::platform::gl::*;
 use crate::platform::sys::*;
-use crate::race::communicator::Communicator;
+use crate::race::camera;
+use crate::race::communicator::{Communicator, SLIDE_IN, ease, supercop_near};
 use crate::race::effects::Effects;
 use crate::res::archive::{NamedArchive, equal_ci, find_file_ci};
 use crate::xvga::inifile::{IniFile, atof, atoi, split_fields};
@@ -58,12 +62,17 @@ pub struct RaceOptions {
 	pub record_lap: f32,
 	pub music_volume: f32,
 	pub sfx_volume: f32,
+	pub police_volume: f32,
+	/// The tune of the race before (Raser.ini [MUSIC]); -1: as Raser.ini has it.
+	pub last_tune: i32,
 	/// game.ini [PLAYER] MONEY and TURBO_AMOUNT (0..100): what the player brings.
 	pub money: i32,
 	/// seconds; a chase must be finished in time (0: none)
 	pub turbo: f32,
 	/// Testing: drive by itself along the drive map (also with A2_AUTOPILOT=1).
 	pub autopilot: bool,
+	/// The menu's OPPONENTS inis flag: chases have no rival racers.
+	pub opponents: bool,
 }
 
 impl Default for RaceOptions {
@@ -85,9 +94,12 @@ impl Default for RaceOptions {
 			record_lap: 0.0,
 			music_volume: -1.0,
 			sfx_volume: -1.0,
+			police_volume: -1.0,
+			last_tune: -1,
 			money: 0,
 			turbo: 0.0,
 			autopilot: false,
+			opponents: true,
 		}
 	}
 }
@@ -106,7 +118,6 @@ pub struct RaceResultEntry {
 #[derive(Clone, Debug, Default)]
 pub struct RaceResult {
 	pub finished: bool,
-	pub arrested: bool,
 	pub time_up: bool,
 	pub total_loss: bool,
 	pub quit: bool,
@@ -118,11 +129,13 @@ pub struct RaceResult {
 	pub money: i32,
 	/// what is left in the tank
 	pub turbo: f32,
+	/// the tune played, for the next race's last_tune
+	pub tune: Option<i32>,
 }
 
 const PI: f32 = 3.14159265;
 // The physics runs at a fixed rate, whatever the frame rate.
-const STEP: f32 = 0.01;
+const STEP: f32 = 1.0 / 66.0;
 
 fn lower(s: &str) -> String {
 	s.chars().map(|c| c.to_ascii_lowercase()).collect()
@@ -219,6 +232,45 @@ struct CarModel {
 	frames: Vec<(Option<Rc<Mesh>>, u32)>,
 }
 
+impl CarModel {
+	/// The heights its front, rear, left and right are touched at.
+	fn bumpers(&self) -> Option<[f32; 4]> {
+		let points = &self.body.as_ref()?.vertices;
+		Some([[0.0, 1.0], [0.0, -1.0], [-1.0, 0.0], [1.0, 0.0]].map(|d| {
+			let out = |v: &crate::engine::mesh::MeshVertex| v.x * d[0] + v.z * d[1];
+			let far = points.iter().map(out).fold(f32::MIN, f32::max);
+			let ys = points.iter().filter(|v| out(v) > far - 0.3).map(|v| v.y);
+			let (lo, hi) = ys.fold((f32::MAX, f32::MIN), |(lo, hi), y| (lo.min(y), hi.max(y)));
+			(lo + hi) / 2.0
+		}))
+	}
+
+	/// The body's farthest points every way: what it lies on. Close to straight down and up
+	/// they are the corners of its floor and its roof, inside of its bulging sides.
+	fn corners(&self) -> Vec<[f32; 3]> {
+		let mut found: Vec<[f32; 3]> = Vec::new();
+		let Some(body) = &self.body else { return found };
+		for up in [-89.0f32, -85.0, -75.0, -60.0, -40.0, -20.0, 0.0, 20.0, 40.0, 60.0, 75.0, 85.0, 89.0] {
+			for round in 0..16 {
+				let ((y, flat), (x, z)) = (up.to_radians().sin_cos(), (round as f32 * PI / 8.0 + 0.1).sin_cos());
+				let out = |p: &[f32; 3]| (p[0] * x + p[2] * z) * flat + p[1] * y;
+				let far = body.vertices.iter().map(|v| [v.x, v.y, v.z]).max_by(|p, q| out(p).total_cmp(&out(q)));
+				if let Some(p) = far.filter(|p| !found.contains(p)) {
+					found.push(p);
+				}
+			}
+		}
+		found
+	}
+
+	/// The sprung body's bounds. None for a body with its wheels on it: it stands on the
+	/// ground, as its wheels would hang over it or sink in it with every move.
+	fn hull(&self) -> Option<([f32; 3], [f32; 3])> {
+		self.wheel.as_ref()?;
+		self.body.as_ref().map(|b| (b.min, b.max))
+	}
+}
+
 thread_local! {
 	/// car_whl.cpp: the windows (the model's third frame) take the stage's [car_reflect]
 	/// sky (FUN_004370f0), the view reflected in them each frame giving where on it
@@ -227,6 +279,45 @@ thread_local! {
 	static CAR_REFLECT_TEX: Cell<u32> = const { Cell::new(0) };
 	static CAR_WINDOWS_ON: Cell<bool> = const { Cell::new(true) };
 	static KNOCK_RND: Cell<u32> = const { Cell::new(1) };
+}
+
+/// The car's position last physics step, for drawing between fixed 10 ms steps (so a
+/// 60/120/144 Hz screen gets smooth motion instead of 100 Hz stepping).
+#[derive(Clone, Copy, Debug, Default)]
+struct CarPose {
+	pos: [f32; 3],
+	yaw: f32,
+	steer: f32,
+	wheel_spin: f32,
+	suspension: Option<Suspension>,
+}
+
+impl CarPose {
+	fn of(car: &Car) -> Self {
+		CarPose { pos: car.pos, yaw: car.yaw, steer: car.steer, wheel_spin: car.wheel_spin, suspension: car.sprung() }
+	}
+}
+
+/// The car's axes for a yaw angle and up vector (Car::axes without a Car).
+fn axes_for(up: &[f32; 3], yaw: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
+	let f = [yaw.sin(), 0.0, yaw.cos()];
+	let d = f[0] * up[0] + f[1] * up[1] + f[2] * up[2];
+	let mut forward = [0f32; 3];
+	let mut u = [0f32; 3];
+	for k in 0..3 {
+		forward[k] = f[k] - up[k] * d;
+	}
+	let l = (forward[0] * forward[0] + forward[1] * forward[1] + forward[2] * forward[2]).sqrt().max(1e-6);
+	for k in 0..3 {
+		forward[k] /= l;
+		u[k] = up[k];
+	}
+	let right = [
+		u[1] * forward[2] - u[2] * forward[1],
+		u[2] * forward[0] - u[0] * forward[2],
+		u[0] * forward[1] - u[1] * forward[0],
+	];
+	(right, u, forward)
 }
 
 fn draw_windows(
@@ -279,10 +370,10 @@ fn draw_windows(
 }
 
 /// tint: the car's light (0..1 each of R, G, B, and A), or None.
-fn draw_car(r: &Renderer, car: &Car, m: &CarModel, windows: bool, phase: i32, tint: Option<&[f32; 4]>) {
-	let (right, up, fwd) = car.axes();
+fn draw_car(r: &Renderer, car: &Car, m: &CarModel, windows: bool, phase: i32, tint: Option<&[f32; 4]>, pose: CarPose) {
+	let ((right, up, fwd), origin, wheel_y) = car.body_pose(axes_for(&car.up, pose.yaw), pose.pos, pose.suspension);
 	glPushMatrix();
-	gl_mult_world(&right, &up, &fwd, &car.pos);
+	gl_mult_world(&right, &up, &fwd, &origin);
 	// A damageable car shows its phase's frame (5, 6, ..) for its body.
 	let pf = (5 + phase) as usize;
 	if pf < m.frames.len() && m.frames[pf].0.is_some() {
@@ -295,7 +386,7 @@ fn draw_car(r: &Renderer, car: &Car, m: &CarModel, windows: bool, phase: i32, ti
 		&& CAR_WINDOWS_ON.get()
 	{
 		if CAR_REFLECT_TEX.get() != 0 {
-			draw_windows(r, win, &right, &up, &fwd, &car.pos, tint);
+			draw_windows(r, win, &right, &up, &fwd, &origin, tint);
 		} else {
 			r.draw_mesh(win, m.windows_tex, tint);
 		}
@@ -306,14 +397,15 @@ fn draw_car(r: &Renderer, car: &Car, m: &CarModel, windows: bool, phase: i32, ti
 			let mut side = -1;
 			while side <= 1 {
 				glPushMatrix();
-				glTranslatef(side as f32 * wp[axle][0], wp[axle][1] + 3.5, wp[axle][2]);
+				let y = wheel_y[2 * axle + usize::from(side > 0)];
+				glTranslatef(side as f32 * wp[axle][0], y, wp[axle][2]);
 				if axle == 0 {
-					gl_rotate(car.steer * 180.0 / PI, 0.0, 1.0, 0.0);
+					gl_rotate(pose.steer * 180.0 / PI, 0.0, 1.0, 0.0);
 				}
 				if side < 0 {
 					gl_rotate(180.0, 0.0, 1.0, 0.0);
 				}
-				gl_rotate((if side < 0 { -1.0 } else { 1.0 }) * car.wheel_spin * 180.0 / PI, 1.0, 0.0, 0.0);
+				gl_rotate((if side < 0 { -1.0 } else { 1.0 }) * pose.wheel_spin * 180.0 / PI, 1.0, 0.0, 0.0);
 				r.draw_mesh(wheel, m.wheel_tex, tint);
 				glPopMatrix();
 				side += 2;
@@ -323,11 +415,48 @@ fn draw_car(r: &Renderer, car: &Car, m: &CarModel, windows: bool, phase: i32, ti
 	glPopMatrix();
 }
 
-/// A race time as the game shows it (menu.ini [FORMAT] TIME=%d:%.2d:%.2d): minutes,
-/// seconds, hundredths.
+/// A race time on the overlay (Ovl_Statistics.cpp FUN_00497230, "%02d:%02d:%d"): minutes,
+/// seconds, tenths, cut off.
 fn format_time(t: f32) -> String {
-	let h = (t * 100.0 + 0.5) as i32;
-	format!("{}:{:02}:{:02}", h / 6000, h / 100 % 60, h % 100)
+	let d = ((t.max(0.0) * 1000.0 + 0.5) as i32) / 100;
+	format!("{:02}:{:02}:{}", d / 600, d / 10 % 60, d % 10)
+}
+
+/// How long a game text shows, fading out (Ovl_Requestors.cpp FUN_00494f10).
+const GAME_TEXT_TIME: f32 = 2.75;
+/// Seconds before the end of a race can be left with Esc, Enter or Space: after the
+/// finish (0x43ac80), when the flag and the text come; otherwise (0x43bd60).
+const END_WAIT_FINISH: f32 = 1.5;
+const END_WAIT_LOST: f32 = 1.0;
+
+/// opponent.ini [Racer <n> Level <league>] <stage>= behaviour, skill, ... for the n'th
+/// opponent, 0..3 (0x419afe).
+fn manners(opponents: &IniFile, n: i32, league: i32, stage: i32) -> Opponent {
+	Opponent::parse(&split_fields(&opponents.get(&format!("Racer {n} Level {league}"), &stage.to_string()), ','))
+}
+
+/// The original's screen (2 across, 2 high) to the overlay.ini's units (Hud_IniFiller.cpp
+/// FUN_0047fd20, FUN_00480500).
+fn element_at(x: f32, y: f32) -> (f32, f32) {
+	((x + 1.0) * 320.0 / UNIT, (1.0 - y) * 240.0 / UNIT)
+}
+
+/// Where a face is in its flight to the finish list (FUN_00492980, FUN_00492c70), t seconds
+/// after the player's finish: 0..1 of the way, or None before it sets off. The first takes
+/// 1.2 s; the others wait for it, 0.2 s apart, and take 0.6 s.
+fn face_flight(place: usize, t: f32) -> Option<f32> {
+	let (delay, length) = if place == 0 { (0.0, 1.2) } else { (1.2 + 0.2 * place as f32, 0.6) };
+	if t < delay { None } else { Some(((t - delay) / length).min(1.0)) }
+}
+
+/// What the communicator says as the player's place (1-based) changes (ai_new.cpp ~0x412900):
+/// the place of the racer that passed, or was passed, and which.
+fn passing(before: i32, now: i32) -> Option<(i32, &'static str)> {
+	match now.cmp(&before) {
+		std::cmp::Ordering::Greater => Some((now - 1, "passing")),
+		std::cmp::Ordering::Less => Some((now + 1, "passed")),
+		std::cmp::Ordering::Equal => None,
+	}
 }
 
 /// Ovl_Portraits.cpp: the racers' faces down the left in race order (game.ini
@@ -341,6 +470,14 @@ struct Face {
 	finish: f32,
 }
 
+/// A face's place on the screen, moving to its slot (FUN_00492ac0).
+struct FaceMove {
+	from: [f32; 2],
+	at: [f32; 2],
+	slot: usize,
+	t: f32,
+}
+
 const GREEN: [f32; 4] = [118.0 / 255.0, 250.0 / 255.0, 0.0, 1.0];
 
 struct Hud {
@@ -348,8 +485,6 @@ struct Hud {
 	lang: Language,
 
 	/// The race's information over the 3D picture, laid out by overlay<car>.ini.
-	flash: f32,
-	flashes: i32,
 	time_limit: f32,
 	/// 0..100
 	turbo: f32,
@@ -357,30 +492,27 @@ struct Hud {
 	damage: f32,
 	/// frames of the radar's flash still to show
 	white: i32,
-	/// A pick-up's text (PrintText), for a few seconds.
-	message: String,
-	message_time: f32,
+	/// The game text and how long it has shown (FUN_00494f10): a new one replaces it.
+	game_text: String,
+	game_text_age: f32,
 	/// the speaking racer's, 0..1100
 	owner_damage: f32,
 	money: i32,
-	/// the police's warning, while it shows
-	warning: String,
-	/// After each lap, for a few seconds: RONDE INFO, its time, the record.
-	lap_info_time: f32,
-	lap_info_lap: f32,
-	lap_info_record: f32,
-	lap_info_new: bool,
 	/// Ovl_Requestors.cpp: 1 paused (P), 2 asking whether to quit (Esc).
 	requestor: i32,
 	/// game.ini [GFX OPTIONS] overlay_detail, toggled with D (CM_KEYB_D); with it off only
 	/// the requestors show.
 	shown: bool,
-	reset_prompt: bool,
 	wrong_way: bool,
 	faces: Vec<Face>,
 	face_names: Vec<String>,
-	/// where each car's face is now, sliding to its place
-	face_y: BTreeMap<i32, f32>,
+	/// each car's face on its way to its place
+	face_moves: BTreeMap<i32, FaceMove>,
+	/// the cars in order as the player finished, and how long ago
+	finish_order: Vec<i32>,
+	finish_time: f32,
+	/// since the start, for the speedometer sliding in and the outline's pulse
+	shown_for: f32,
 
 	blink: f32,
 
@@ -398,28 +530,23 @@ impl Default for Hud {
 		Hud {
 			overlay: Overlay::default(),
 			lang: Language::default(),
-			flash: 0.0,
-			flashes: 0,
 			time_limit: 0.0,
 			turbo: 0.0,
 			damage: 0.0,
 			white: 0,
-			message: String::new(),
-			message_time: 0.0,
+			game_text: String::new(),
+			game_text_age: GAME_TEXT_TIME,
 			owner_damage: 0.0,
 			money: 0,
-			warning: String::new(),
-			lap_info_time: 0.0,
-			lap_info_lap: 0.0,
-			lap_info_record: 0.0,
-			lap_info_new: false,
 			requestor: 0,
 			shown: true,
-			reset_prompt: false,
 			wrong_way: false,
 			faces: Vec::new(),
 			face_names: Vec::new(),
-			face_y: BTreeMap::new(),
+			face_moves: BTreeMap::new(),
+			finish_order: Vec::new(),
+			finish_time: 0.0,
+			shown_for: 0.0,
 			blink: 0.0,
 			frame_dt: 0.0,
 			flag_on: true,
@@ -436,8 +563,14 @@ impl Hud {
 		self.lang.load(dir);
 	}
 
+	fn say(&mut self, text: i32, default: &str) {
+		self.game_text = self.lang.get(text, default);
+		self.game_text_age = 0.0;
+	}
+
 	fn draw_faces(&mut self, r: &Renderer, dt: f32, finished: bool) {
-		if self.faces.is_empty() {
+		// Only with opponents (FUN_00493a40).
+		if self.faces.len() < 2 {
 			return;
 		}
 		let Some((sx, sy0)) = self.overlay.origin("PLAYER_0") else { return };
@@ -449,48 +582,83 @@ impl Hud {
 				best = f.finish;
 			}
 		}
-		for k in 0..self.faces.len() {
+		if finished {
+			if self.finish_order.is_empty() {
+				self.finish_order = self.faces.iter().map(|f| f.car).collect();
+				for m in self.face_moves.values_mut() {
+					m.from = m.at;
+				}
+			}
+			self.finish_time += dt;
+		}
+		let count = self.faces.len();
+		for k in 0..count {
 			let f = &self.faces[k];
 			if f.car < 0 || f.car as usize >= self.face_names.len() {
 				continue;
 			}
 			let el = &self.face_names[f.car as usize];
 			let Some((ex, ey)) = self.overlay.origin(el) else { continue };
-			let want = sy0 + (sy1 - sy0) * k as f32;
-			let y = self.face_y.entry(f.car).or_insert(want);
-			*y += (want - *y) * 1.0f32.min(dt * 6.0);
-			let y = *y;
+			let place = self.finish_order.iter().position(|&c| c == f.car).unwrap_or(k);
+			let slot = [sx, sy0 + (sy1 - sy0) * k as f32];
+			let m = self.face_moves.entry(f.car).or_insert(FaceMove { from: slot, at: slot, slot: k, t: 0.6 });
+			// The list at the finish.
+			let list_y = 0.5 - 1.5 / count as f32 * place as f32;
+			let flight = if finished { face_flight(place, self.finish_time) } else { None };
+			let (mut angle, mut zoom) = (0.0, 1.0);
+			let (to, way) = if finished {
+				let way = flight.unwrap_or(0.0);
+				if place == 0 && way < 1.0 {
+					angle = way * 720.0;
+					zoom = 1.0 + 0.3 * (way * PI).sin();
+				}
+				(element_at(-0.4, list_y).into(), way)
+			} else {
+				if m.slot != k {
+					*m = FaceMove { from: m.at, at: m.at, slot: k, t: 0.0 };
+				}
+				m.t += dt;
+				(slot, m.t / 0.6)
+			};
+			let e = ease(way);
+			m.at = [m.from[0] + (to[0] - m.from[0]) * e, m.from[1] + (to[1] - m.from[1]) * e];
+			let [x, y] = m.at;
 			glPushMatrix();
-			glTranslatef(sx - ex, y - ey, 0.0);
-			self.overlay.element(r, el, 0.0, 1.0, 1.0, 0);
+			glTranslatef(x - ex, y - ey, 0.0);
+			// FUN_00493640: the opponents see-through (0xb4ffffff) until the finish.
+			let alpha = if finished || f.player { 1.0 } else { 180.0 / 255.0 };
+			self.overlay.element_coloured(r, el, angle, zoom, 1.0, 0, &[1.0, 1.0, 1.0, alpha]);
 			glPopMatrix();
 			if f.player
-				&& let Some((ox, oy)) = self.overlay.origin("OVL_PLAYER_OUTLINE")
+				&& !finished && let Some((ox, oy)) = self.overlay.origin("OVL_PLAYER_OUTLINE")
 			{
+				// FUN_00493d60: between 0x80 and 0xff grey, 0.6 s either way.
+				let c = 1.0 - (127.0 / 255.0) * (self.shown_for % 1.2 / 0.6 - 1.0).abs();
 				glPushMatrix();
-				glTranslatef(sx - ox, y - oy, 0.0);
-				self.overlay.element(r, "OVL_PLAYER_OUTLINE", 0.0, 1.0, 1.0, 0);
+				glTranslatef(x - ox, y - oy, 0.0);
+				self.overlay.element_coloured(r, "OVL_PLAYER_OUTLINE", 0.0, 1.0, 1.0, 0, &[c, c, c, 1.0]);
 				glPopMatrix();
 			}
-			if finished && !(f.player && self.blink % 0.6 >= 0.3) {
+			if let Some(way) = flight
+				&& !(f.player && self.blink % 0.6 >= 0.3)
+			{
 				let mut buf = "--:--:-".to_string();
 				if f.finish >= 0.0 {
-					let ds = ((if f.finish > best { f.finish - best } else { f.finish }) * 10.0) as i32;
-					buf = format!(
-						"{}{:02}:{:02}:{}",
-						if f.finish > best { "+" } else { "" },
-						ds / 600,
-						ds / 10 % 60,
-						ds % 10
-					);
+					buf = if f.finish > best {
+						format!("+{}", format_time(f.finish - best))
+					} else {
+						format_time(f.finish)
+					};
 				}
-				self.overlay.text(sx + 32.0, y - 9.0, &buf, 0.7, &GREEN, false, false);
+				let (tx, ty) = element_at(1.0 - 0.9 * ease(way), list_y);
+				self.overlay.string_at(&format!("STRING_FINISH_POS_{}", place + 1), tx, ty, &buf);
 			}
 		}
 	}
 
-	/// The communicator (Ovl_Communicator.cpp): sliding up from below the screen for a
-	/// message, the speaker's portrait, the text, their car's health, the cop alert lamp.
+	/// The communicator (Ovl_Communicator.cpp): sliding in from the left (FUN_0048f0d0:
+	/// from -1 to 0.011) for a message, the speaker's portrait, the text, their car's health,
+	/// the cop alert lamp.
 	fn draw_communicator(&self, r: &Renderer, comm: Option<&Communicator>) {
 		let Some(comm) = comm else { return };
 		if comm.slide >= 1.0 {
@@ -498,14 +666,15 @@ impl Hud {
 		}
 		let o = &self.overlay;
 		glPushMatrix();
-		glTranslatef(0.0, comm.slide * 160.0, 0.0);
+		// An offset of -1 (out) to 0.011 (in) from where overlay.ini has it.
+		glTranslatef(element_at(0.011 - 1.011 * comm.slide, 0.0).0 - element_at(0.0, 0.0).0, 0.0, 0.0);
+		o.element(r, "OVL_COMMUNICATOR_BODY", 0.0, 1.0, 1.0, 0);
 		o.element(r, "OVL_COMMUNICATOR_GLAS1", 0.0, 1.0, 1.0, 0);
+		o.element(r, "OVL_COMMUNICATOR_GLAS2", 0.0, 1.0, 1.0, 0);
 		if !comm.photo.is_empty() {
 			o.element(r, &comm.photo, 0.0, 1.0, 1.0, 0);
 		}
-		o.element(r, "OVL_COMMUNICATOR_GLAS2", 0.0, 1.0, 1.0, 0);
-		o.element(r, "OVL_COMMUNICATOR_BODY", 0.0, 1.0, 1.0, 0);
-		if comm.owner >= 0 {
+		if comm.shows_health() {
 			o.element(r, "OVL_COMMUNICATOR_HLTH_BK", 0.0, 1.0, 1.0, 0);
 			o.element(r, "OVL_COMMUNICATOR_HLTH", 0.0, 1.0, (self.owner_damage / 1100.0).clamp(0.0, 1.0), 0);
 		}
@@ -522,10 +691,11 @@ impl Hud {
 	}
 
 	fn draw_flag(&mut self, rules: &RaceRules) {
-		if !self.flag_on || rules.phase != RaceRules::FINISHED || rules.finished_at > 3.0 {
+		if !self.flag_on || rules.phase != RaceRules::FINISHED || rules.finished_at < END_WAIT_FINISH {
 			return;
 		}
 		self.flag_clock += self.frame_dt;
+		self.overlay.begin_flat();
 		let flag_clock = self.flag_clock;
 		glDisable(GL_TEXTURE_2D);
 		glDisable(GL_ALPHA_TEST);
@@ -534,11 +704,12 @@ impl Hud {
 		let at = |col: i32, row: i32| -> ([f32; 2], i32) {
 			let x = col as f32 * 0.625 - 5.0;
 			let y = row as f32 * 0.75 - 3.75;
-			let wave = (flag_clock * 5.0 + col as f32 * 0.7 + row as f32 * 0.35).sin();
-			let z = 5.0 + wave * 0.6;
-			let shade = (256 - (wave * 96.0 + 64.0) as i32).clamp(128, 255);
-			// As seen at 60 degrees: 2.89 high and 3.85 wide fill the picture at 5.
-			([320.0 + x * 5.0 / z / 3.85 * 320.0, 240.0 - y * 5.0 / z / 2.89 * 240.0], shade)
+			// 0x43fe20: a 2 s cycle, 1/32 of a wave a column and 1/64 a row, 1 deep.
+			let wave = (PI * (flag_clock + col as f32 / 16.0 + row as f32 / 32.0)).sin();
+			let z = 5.0 + wave;
+			let shade = (256 - ((wave + 1.0) * 64.0) as i32).clamp(128, 255);
+			// As seen at 67.5 degrees across: 2.51 high and 3.34 wide fill the picture at 5.
+			([320.0 + x * 5.0 / z / 3.34 * 320.0, 240.0 - y * 5.0 / z / 2.51 * 240.0], shade)
 		};
 		glBegin(GL_QUADS);
 		for row in 0..10 {
@@ -578,6 +749,7 @@ impl Hud {
 				&GREEN,
 				true,
 				false,
+				usize::MAX,
 			);
 			self.overlay.text(
 				x,
@@ -587,6 +759,7 @@ impl Hud {
 				&GREEN,
 				true,
 				false,
+				usize::MAX,
 			);
 		}
 	}
@@ -601,11 +774,13 @@ impl Hud {
 		comm: Option<&Communicator>,
 	) {
 		self.overlay.begin();
+		self.shown_for += self.frame_dt;
 		if !self.shown {
 			self.draw_requestor(r);
 			return;
 		}
 		self.draw_flag(rules);
+		self.overlay.begin();
 		self.draw_faces(r, self.frame_dt, rules.phase == RaceRules::FINISHED);
 		self.draw_communicator(r, comm);
 		let o = &self.overlay;
@@ -619,6 +794,7 @@ impl Hud {
 		}
 		// FLITS: the screen white for a frame or two (palette 235,235,235).
 		if self.white > 0 {
+			o.begin_flat();
 			glDisable(GL_TEXTURE_2D);
 			glColor4f(0.92, 0.92, 0.92, 1.0);
 			glBegin(GL_TRIANGLE_STRIP);
@@ -630,8 +806,13 @@ impl Hud {
 			glColor4f(1.0, 1.0, 1.0, 1.0);
 			glEnable(GL_TEXTURE_2D);
 			self.white -= 1;
+			o.begin();
 		}
-		// The speedometer: 160 degrees for 0..200 km/h.
+		// The speedometer, with the money, slides in from the right (FUN_0048ee50,
+		// FUN_0048f140: from 1 to 0).
+		glPushMatrix();
+		glTranslatef((1.0 - ease(self.shown_for / SLIDE_IN)) * element_at(0.0, 0.0).0, 0.0, 0.0);
+		// 160 degrees for 0..200 km/h.
 		o.element(r, "OVL_SPEEDOMETER_BODY", 0.0, 1.0, 1.0, 0);
 		o.element(r, "OVL_SPEEDOMETER_STRIPES", 0.0, 1.0, 1.0, 0);
 		o.element(r, "OVL_SPEEDOMETER_DIAL", car.speed_kmh().min(200.0) / 200.0 * 160.0, 1.0, 1.0, 0);
@@ -654,96 +835,48 @@ impl Hud {
 			o.element(r, "OVL_SPEEDOMETER_GRN_GLOW", 0.0, 1.0, 1.0, 0);
 		}
 		o.element(r, "OVL_SPEEDOMETER_GLAS", 0.0, 1.0, 1.0, 0);
-		o.string("STRING_RACE_TIME_VALUE", &format_time(rules.time));
-		if self.time_limit > 0.0 && rules.phase == RaceRules::RACING {
-			o.string("STRING_COUNTDOWN_TIMER", &format_time(0.0f32.max(self.time_limit - rules.time)));
-		}
-		if rules.circuit {
-			let buf = format!("{} {}/{}", lang.get(TXT_LAP, "RONDE"), rules.lap.min(rules.laps), rules.laps);
-			o.string("STRING_CUR_LAP", &buf);
-		}
-		let buf = format!("{} {}/{}", lang.get(TXT_POS, "POSITIE"), position, racers);
-		o.string("STRING_CUR_POS", &buf);
 		let buf = format!("{:06}", self.money.clamp(0, 999999));
 		o.string("STRING_EURO_SIGN", "");
 		o.string("STRING_EURO_MONEY", &buf);
+		o.string("STRING_DAMAGE_TXT", &lang.get(TXT_DAMAGE, "SCHADE"));
+		glPopMatrix();
+		// Ovl_Statistics.cpp FUN_00496b10: the lap's time (timer 0), the chase's clock.
+		o.string("STRING_RACE_TIME_VALUE", &format_time(rules.lap_time()));
+		if self.time_limit > 0.0 {
+			o.string("STRING_COUNTDOWN_TIMER", &format_time(self.time_limit - rules.time));
+		}
+		let buf = format!("{} {}/{}", lang.get(TXT_LAP, "RONDE"), rules.lap.min(rules.laps), rules.laps);
+		o.string("STRING_CUR_LAP", &buf);
+		let buf = format!("{} {}/{}", lang.get(TXT_POS, "POSITIE"), position, racers);
+		o.string("STRING_CUR_POS", &buf);
 		if self.wrong_way && rules.phase == RaceRules::RACING {
 			o.element(r, "OVL_TURNAROUND_FRAME", 0.0, 1.0, 1.0, 0);
 		}
 		self.draw_requestor(r);
 		let o = &self.overlay;
-		let lang = &self.lang;
-		// 3, 2, 1, go: each digit grows in during its second.
-		if rules.phase == RaceRules::COUNTDOWN {
-			let n = (rules.countdown as i32 + 1).clamp(1, 3);
-			let f = rules.countdown - (n - 1) as f32;
-			o.element(r, &format!("OVL_START_DIGIT_{}", n), 0.0, 1.5 + (1.0 - f) * 0.5, 1.0, 0);
-		} else if rules.phase == RaceRules::RACING && rules.time < 1.0 {
-			o.element(r, "OVL_START_GO", 0.0, 1.5 + rules.time, 1.0, 0);
-		} else if rules.phase == RaceRules::RACING
-			&& rules.circuit
-			&& rules.lap == rules.laps
-			&& rules.laps > 1
-			&& rules.time - rules.lap_start < 3.0
-		{
-			o.string("STRING_GAME_TEXT", &lang.get(TXT_LAST_LAP, "LAATSTE RONDE"));
-		} else if rules.phase == RaceRules::TIME_UP {
-			o.string("STRING_TIME_UP", "");
-			o.string("STRING_FINISH_TEXT", "");
-		} else if rules.phase == RaceRules::TOTAL_LOSS {
-			o.string("STRING_TOTAL_LOSS", &lang.get(TXT_TOTAL_LOSS, "TOTAL LOSS"));
-			o.string("STRING_FINISH_TEXT", "");
-		} else if rules.phase == RaceRules::ARRESTED {
-			o.string("STRING_ARRESTED", &lang.get(TXT_ARRESTED, "GEARRESTEERD"));
-			o.string("STRING_FINISH_TEXT", "");
-		} else if !self.warning.is_empty() {
-			o.string("STRING_GAME_TEXT", &self.warning);
-		} else if self.lap_info_time > 0.0 && rules.phase == RaceRules::RACING {
-			o.string(
-				"STRING_GAME_TEXT",
-				&lang.get(
-					if self.lap_info_new { TXT_NEW_LAP_RECORD } else { TXT_LAP_INFO },
-					if self.lap_info_new { "NIEUW RONDE RECORD" } else { "RONDE INFO" },
-				),
-			);
-			o.text(
-				320.0,
-				175.0,
-				&(lang.get(TXT_TIME, "TIJD") + " " + &format_time(self.lap_info_lap)),
-				0.8,
-				&GREEN,
-				true,
-				false,
-			);
-			if self.lap_info_record > 0.0 {
-				o.text(
-					320.0,
-					197.0,
-					&(lang.get(TXT_RECORD, "RECORD") + " " + &format_time(self.lap_info_record)),
-					0.8,
-					&GREEN,
-					true,
-					false,
-				);
-			}
-		} else if self.flash > 0.0 {
-			o.string("STRING_GAME_TEXT", &lang.get(TXT_FLASH_FINE, "FLITS BOETE  -50 EURO"));
-		} else if self.reset_prompt && rules.phase == RaceRules::RACING {
-			o.string("STRING_GAME_TEXT", &lang.get(TXT_RESET, "DRUK ENTER/RETURN VOOR RESET"));
-		} else if self.message_time > 0.0 && rules.phase == RaceRules::RACING {
-			o.string("STRING_GAME_TEXT", &self.message);
-		} else if rules.phase == RaceRules::FINISHED {
-			o.string("STRING_GAME_TEXT", &lang.get(TXT_FINISHED, "GEFINISHT"));
-			let pos = lang.get(TXT_POSITION, "POSITIE: %d");
-			o.string("STRING_RACE_OVER", &format_int(&pos, position));
-			let rt = lang.get(TXT_RACE_TIME, "RACE TIJD") + " " + &format_time(rules.time);
-			o.text(320.0, 175.0, &rt, 1.0, &GREEN, true, false);
-			let mut i = 0;
-			while i < rules.lap_times.len() && rules.circuit {
-				let buf = format!("{} {}  {}", lang.get(TXT_LAP, "RONDE"), i + 1, format_time(rules.lap_times[i]));
-				o.text(320.0, 205.0 + 22.0 * i as f32, &buf, 0.8, &GREEN, true, false);
-				i += 1;
-			}
+		// 3, 2, 1, go (Ovl_Start.cpp FUN_00496110): each digit appears at scale 1 and
+		// over 0.9 s grows to 9 while fading out; GO does the same over 1.0 s.
+		if let Some((n, fr)) = rules.digit() {
+			o.element_faded(r, &format!("OVL_START_DIGIT_{}", n), 0.0, 1.0 + 8.0 * fr, 1.0, 0, 1.0 - fr);
+		} else if rules.phase == RaceRules::RACING && rules.since_go < 1.0 {
+			let fr = rules.since_go.clamp(0.0, 1.0);
+			o.element_faded(r, "OVL_START_GO", 0.0, 1.0 + 8.0 * fr, 1.0, 0, 1.0 - fr);
+		}
+		if self.game_text_age < GAME_TEXT_TIME && !self.game_text.is_empty() {
+			o.string_faded("STRING_GAME_TEXT", &self.game_text, 1.0 - self.game_text_age / GAME_TEXT_TIME);
+		}
+		// Ovl_Requestors.cpp FUN_004950c0, the screen's states 5 (finish), 6 (total loss),
+		// 7 (arrest, which the
+		// original never gets to) and 12 (time up); the texts are the overlay's own.
+		let end = match rules.phase {
+			RaceRules::TIME_UP => Some("STRING_TIME_UP"),
+			RaceRules::TOTAL_LOSS => Some("STRING_TOTAL_LOSS"),
+			_ => None,
+		};
+		if let Some(end) = end {
+			o.string("STRING_RACE_OVER", "");
+			o.string(end, "");
+		} else if rules.phase == RaceRules::FINISHED && rules.finished_at >= END_WAIT_FINISH {
 			o.string("STRING_FINISH_TEXT", "");
 		}
 	}
@@ -916,6 +1049,16 @@ impl Piece {
 	const OFF: i32 = 2;
 }
 
+/// 0x44ec9b, 0..10: half the speed sideways, and how much faster or slower the rear wheels
+/// turn than the car goes, m/s.
+fn slip_level(car: &Car) -> i32 {
+	let (right, _, fwd) = car.axes();
+	let vl = car.vel[0] * right[0] + car.vel[2] * right[2];
+	let vf = car.vel[0] * fwd[0] + car.vel[2] * fwd[2];
+	let spin = car.wheel_speed[1] * car.spec.wheel_radius / UNITS - vf;
+	if car.airborne { 0 } else { ((0.5 * vl).hypot(spin) as i32).clamp(0, 10) }
+}
+
 /// One car in the race, with its driver (the player or the computer).
 struct Racer {
 	car: Car,
@@ -935,9 +1078,7 @@ struct Racer {
 	target: usize,
 	plan: CopPlan,
 	/// a racer's: how long stopped with a cop beside
-	caught_time: f32,
 	/// a computer racer the police took off the road
-	arrested: bool,
 	/// ai_supercop.cpp: D.T. Harry's humvee (TrackObject type 28), after the player from
 	/// the moment it sees it to the end.
 	supercop: bool,
@@ -945,27 +1086,26 @@ struct Racer {
 	/// player comes by, then driving out along it.
 	path: Option<usize>,
 	hidden: bool,
-	on_path: bool,
-	path_f: f32,
-	/// FUN_004a8200: lit as the road under it (its colour's light), following it the
-	/// faster the faster it goes.
-	light: f32,
+	/// FUN_004a8200: the car's light, R, G, B: the road's colour under it, followed; the
+	/// stage's ambient light comes on top.
+	light: [f32; 3],
 	/// its engine heard by the player
 	engine_voice: i32,
-	/// ai_racer.cpp, opponent.ini IRRITATING: bumped by the player it gets irritated
-	/// (IrritationBashIncrement, falling off), and past the threshold goes after it for a
-	/// while (STATE_IRRITATING).
-	irritating: bool,
-	irritation: f32,
-	revenge: f32,
-	/// its opponent.ini skill, before intel.ini's catch-up
-	base_skill: f32,
+	/// a traffic car sounding its horn at the player (the voice; one car at a time)
+	horn: Option<i32>,
+	/// opponent.ini's words for it, and whether it is at the player now (IRRITATING,
+	/// AGGRESSIVE or PUSHING).
+	manners: Opponent,
+	provoked: bool,
+	/// The speed limit of the zone it is in, m/s.
+	zone_limit: f32,
 	/// last frame's, for the communicator
 	was_police: i32,
-	/// ahead of the player last frame (1), behind (0), unknown
-	was_ahead: i32,
+	/// a traffic car's chunk last frame
+	was_chunk: i32,
 	safe: Vec<Safe>,
-	stuck: f32,
+	/// How long it has been spinning wildly, s.
+	wild: f32,
 	damage_model: DamageModel,
 	/// 0..1100
 	damage: f32,
@@ -973,7 +1113,14 @@ struct Racer {
 	phase: i32,
 	/// clock of the last knock: 60 ms between two
 	last_hit: f32,
-	last_respawn: f32,
+	/// clock of its last puff of smoke as a wreck
+	last_smoke: f32,
+	/// state before the current physics step, for drawing between steps
+	prev_pos: [f32; 3],
+	prev_yaw: f32,
+	prev_steer: f32,
+	prev_wheel_spin: f32,
+	prev_suspension: Option<Suspension>,
 }
 
 impl Default for Racer {
@@ -991,29 +1138,30 @@ impl Default for Racer {
 			siren: 0,
 			target: 0,
 			plan: CopPlan::default(),
-			caught_time: 0.0,
-			arrested: false,
 			supercop: false,
 			path: None,
 			hidden: false,
-			on_path: false,
-			path_f: 0.0,
-			light: 255.0,
+			light: [255.0; 3],
 			engine_voice: 0,
-			irritating: false,
-			irritation: 0.0,
-			revenge: 0.0,
-			base_skill: 1.0,
+			horn: None,
+			manners: Opponent::parse(&[]),
+			provoked: false,
+			zone_limit: 0.0,
 			was_police: Racer::NONE,
-			was_ahead: -1,
+			was_chunk: -1,
 			safe: Vec::new(),
-			stuck: 0.0,
+			wild: 0.0,
 			damage_model: DamageModel::default(),
 			damage: 0.0,
 			pieces: Vec::new(),
 			phase: 0,
 			last_hit: -1.0,
-			last_respawn: -100.0,
+			last_smoke: -1.0,
+			prev_pos: [0.0; 3],
+			prev_yaw: 0.0,
+			prev_steer: 0.0,
+			prev_wheel_spin: 0.0,
+			prev_suspension: None,
 		}
 	}
 }
@@ -1023,6 +1171,32 @@ impl Racer {
 	const WAITING: i32 = 1;
 	const CHASING: i32 = 2;
 	const GAVE_UP: i32 = 3;
+	/// A path's police car driving along it, and stopped at its end.
+	const ON_PATH: i32 = 4;
+	const PARKED: i32 = 5;
+
+	/// The car's drawn pose, interpolated between the last two physics steps; a jump
+	/// (respawn, teleport, path vehicle) draws the current pose instead.
+	fn pose(&self, alpha: f32) -> CarPose {
+		let cur = CarPose::of(&self.car);
+		if self.hidden {
+			return cur;
+		}
+		let dx = cur.pos[0] - self.prev_pos[0];
+		let dy = cur.pos[1] - self.prev_pos[1];
+		let dz = cur.pos[2] - self.prev_pos[2];
+		if dx * dx + dy * dy + dz * dz > 100.0 * 100.0 {
+			return cur;
+		}
+		let a = alpha.clamp(0.0, 1.0);
+		CarPose {
+			pos: [self.prev_pos[0] + dx * a, self.prev_pos[1] + dy * a, self.prev_pos[2] + dz * a],
+			yaw: self.prev_yaw + (cur.yaw - self.prev_yaw) * a,
+			steer: self.prev_steer + (cur.steer - self.prev_steer) * a,
+			wheel_spin: self.prev_wheel_spin + (cur.wheel_spin - self.prev_wheel_spin) * a,
+			suspension: cur.suspension.map(|s| self.prev_suspension.map_or(s, |p| p.lerp(&s, a))),
+		}
+	}
 
 	/// FUN_00425310: one knock with impulse imp; true if it did damage.
 	fn hit(&mut self, t: &DamageTable, imp: f32, clock: f32, invulnerable: bool) -> bool {
@@ -1041,43 +1215,45 @@ impl Racer {
 		true
 	}
 
-	fn respawn(&mut self, world: &CollisionWorld, clock: f32, track: &Track) {
-		// Put back twice in a short while (the safe spot leads straight back into the
-		// water): onto a lane of the drive map that runs the race's way, near where it is,
-		// facing along it.
-		let again = clock - self.last_respawn < 20.0;
-		self.last_respawn = clock;
-		if (again || self.safe.is_empty())
-			&& let Some(lanes) = &self.ai.race_lanes
+	/// FUN_00419450: a rival (0x4197f2), a police car (0x407300, 0x41ed30) or the player
+	/// (0x44ea60) turning at over 10 rad/s, about any axis, for a quarter of a second "has
+	/// been corrected". Lying on its roof is not (but see Hunt::RolledOver).
+	fn spins_wildly(&mut self, dt: f32) -> bool {
+		let tilting = self.car.suspension.map_or(0.0, |s| s.pitch_rate.abs().max(s.roll_rate.abs()));
+		let fast = self.car.yaw_rate.abs().max(tilting) > 10.0;
+		self.wild = if fast && !self.traffic { self.wild + dt } else { 0.0 };
+		let corrected = self.wild > 0.25;
+		if corrected {
+			self.wild = 0.0;
+		}
+		corrected
+	}
+
+	fn respawn(&mut self, world: &CollisionWorld, clock: f32, track: &Track, busy: &[i32]) {
+		// FUN_0040e5a0: from the car's chunk on, up to ten of them, the first with a node
+		// of the drive map on the car's side of the road without a car on it (busy: the
+		// nodes of all): put there, 20 above the road, facing along the chunk.
+		let n = track.road.chunks.len() as i32;
+		if let Some(lanes) = &self.ai.race_lanes
+			&& n > 0
 		{
-			let mut best_node = -1i32;
-			let mut bd = 1e30f32;
-			let mut i = 0;
-			while i < track.drive.len() && i < lanes.len() {
-				let dn = &track.drive[i];
-				if !lanes[i] || dn.next < 0 || dn.next >= track.drive.len() as i32 {
-					i += 1;
-					continue;
-				}
-				let dx = dn.pos[0] - self.car.pos[0];
-				let dz = dn.pos[2] - self.car.pos[2];
-				let d = dx * dx + dz * dz;
-				if d < bd {
-					bd = d;
-					best_node = i as i32;
-				}
-				i += 1;
-			}
-			if best_node >= 0 {
-				let dn = &track.drive[best_node as usize];
-				let q = &track.drive[dn.next as usize].pos;
-				let yaw = (q[0] - dn.pos[0]).atan2(q[2] - dn.pos[2]);
-				self.car.place_at(world, &dn.pos, yaw);
-				self.safe = vec![Safe { pos: dn.pos, yaw, time: clock - 2.0 }];
-				self.ai.node = dn.next;
+			let with = !self.ai.against;
+			let chunks: Vec<i32> = track.drive.iter().map(|d| world.nearest_chunk(d.pos[0], d.pos[2], -1)).collect();
+			for c in (0..10).map(|i| (self.car.chunk.max(0) + i) % n) {
+				let found = (0..track.drive.len())
+					.find(|&i| chunks[i] == c && lanes.get(i) == Some(&with) && !busy.contains(&(i as i32)));
+				let Some(i) = found else { continue };
+				let (a, b) = (track.road_centre(c), track.road_centre(c + 1));
+				let yaw = (b[0] - a[0]).atan2(b[2] - a[2]) + if with { 0.0 } else { PI };
+				let pos = track.drive[i].pos;
+				self.car.place_at(world, &pos, yaw);
+				self.car.pos[1] += 20.0;
+				self.safe = vec![Safe { pos, yaw, time: clock - 2.0 }];
+				self.ai.node = -1;
 				return;
 			}
 		}
+		// Nowhere near: back where it last drove well.
 		if self.safe.is_empty() {
 			return;
 		}
@@ -1142,10 +1318,10 @@ fn set_phase(
 		return;
 	}
 	let Some(parts) = t.parts.get(&rc.damage_model.phases[phase as usize]) else { return };
+	// Parts with damaged = 0 exist on a pristine car too (they bend at the first
+	// damage); only damaged >= 1101 is the never-damaged sentinel, handled in
+	// update_pieces.
 	for d in parts {
-		if d.damaged <= 0 {
-			continue;
-		}
 		let mut p = Piece { def: d.clone(), mesh: None, tex: 0, state: Piece::ON, bent_at: 0.0 };
 		if let Some(f) = track.animation(&d.anim)
 			&& !f.is_empty()
@@ -1210,13 +1386,13 @@ fn update_pieces(
 
 /// The pieces in the car's frame: attached at pos (1 lower), bent at pos2 turned by rot
 /// (FUN_004a5a40: z, then x, then y).
-fn draw_pieces(r: &Renderer, rc: &Racer) {
+fn draw_pieces(r: &Renderer, rc: &Racer, pose: CarPose) {
 	if rc.pieces.is_empty() {
 		return;
 	}
-	let (right, up, fwd) = rc.car.axes();
+	let ((right, up, fwd), origin, _) = rc.car.body_pose(axes_for(&rc.car.up, pose.yaw), pose.pos, pose.suspension);
 	glPushMatrix();
-	gl_mult_world(&right, &up, &fwd, &rc.car.pos);
+	gl_mult_world(&right, &up, &fwd, &origin);
 	for p in &rc.pieces {
 		let Some(mesh) = &p.mesh else { continue };
 		if p.state == Piece::OFF {
@@ -1238,10 +1414,39 @@ fn draw_pieces(r: &Renderer, rc: &Racer) {
 	glPopMatrix();
 }
 
+/// The steering (-1..1) from the two keys: each one's action rises and falls at 2/s by itself
+/// (FUN_0046f530, CInputDevice.cpp FUN_004f0df0), so going over from one to the other turns
+/// the wheels at twice that.
+fn steer_ramp(keys: &mut [f32; 2], left: bool, right: bool, dt: f32) -> f32 {
+	for (k, held) in keys.iter_mut().zip([left, right]) {
+		*k = (*k + if held { 2.0 * dt } else { -2.0 * dt }).clamp(0.0, 1.0);
+	}
+	keys[1] - keys[0]
+}
+
+/// The accelerator and brake of the keys or a joypad (FUN_0046f530): while held each climbs
+/// by itself, the accelerator by 300% and the brake by 320% a second (FUN_0046f2a0,
+/// FUN_0046f2e0; 5769d4, 5769d8); let go it is off at once.
+fn pedal_ramp(pedals: &mut [f32; 2], throttle: bool, brake: bool, dt: f32) -> [f32; 2] {
+	for (k, (held, rate)) in pedals.iter_mut().zip([(throttle, 3.0), (brake, 3.2)]) {
+		*k = if held { (*k + rate * dt).min(1.0) } else { 0.0 };
+	}
+	*pedals
+}
+
+/// The accelerator and brake from a control device's: input.cpp FUN_0046f530, FUN_0046f960.
+fn pad_pedals(device: i32, throttle: f32, brake: f32) -> (f32, f32) {
+	if device == 3 {
+		return ((throttle - brake).max(0.0), (brake - throttle).max(0.0));
+	}
+	(if throttle > 0.5 { 1.0 } else { 0.0 }, if brake > 0.5 { 1.0 } else { 0.0 })
+}
+
 /// Two cars touching: pushed apart, the speed along the line between them shared out as
-/// a slightly bouncy collision of their masses. Each car is two circles, front and back.
-/// Pushes two cars apart; the speed they met at (m/s), 0 if they didn't.
-fn collide(a: &mut Car, b: &mut Car) -> f32 {
+/// a slightly bouncy collision of their masses, turning them if it is off their middles.
+/// Each car is two circles, front and back. traffic: which of them is a traffic car, of
+/// CAR_CFG.INI's mass and its own material. The speed they met at (m/s), 0 if they didn't.
+fn collide(a: &mut Car, b: &mut Car, traffic: [bool; 2]) -> f32 {
 	let circles = |c: &Car| -> [[f32; 2]; 2] {
 		let fx = c.yaw.sin();
 		let fz = c.yaw.cos();
@@ -1269,18 +1474,37 @@ fn collide(a: &mut Car, b: &mut Car) -> f32 {
 			let d = d2.sqrt();
 			let nx = dx / d;
 			let nz = dz / d;
-			let push = (r - d) / 2.0;
-			a.pos[0] -= nx * push;
-			a.pos[2] -= nz * push;
-			b.pos[0] += nx * push;
-			b.pos[2] += nz * push;
-			let rel = (b.vel[0] - a.vel[0]) * nx + (b.vel[2] - a.vel[2]) * nz;
+			// Positional correction shared by inverse mass.
+			let push = r - d;
+			let ma = if traffic[0] { a.spec.knock_mass } else { a.spec.mass };
+			let mb = if traffic[1] { b.spec.knock_mass } else { b.spec.mass };
+			a.pos[0] -= nx * push * (mb / (ma + mb));
+			a.pos[2] -= nz * push * (mb / (ma + mb));
+			b.pos[0] += nx * push * (ma / (ma + mb));
+			b.pos[2] += nz * push * (ma / (ma + mb));
+			// Between the circles, from each car's mass centre.
+			let at = [p[0] + nx * ra, p[1] + nz * ra];
+			let from = |c: &Car| {
+				let m = c.mass_point();
+				[(at[0] - m[0]) / car::UNITS, (at[1] - m[1]) / car::UNITS]
+			};
+			let (qa, qb) = (from(a), from(b));
+			let (va, vb) = (a.speed_at(qa), b.speed_at(qb));
+			let (n, t) = ([nx, nz], [-nz, nx]);
+			let along = |d: [f32; 2]| (vb[0] - va[0]) * d[0] + (vb[1] - va[1]) * d[1];
+			let rel = along(n);
 			if rel < 0.0 {
-				let j = -(1.0 + 0.3) * rel / (1.0 / a.spec.mass + 1.0 / b.spec.mass);
-				a.vel[0] -= j / a.spec.mass * nx;
-				a.vel[2] -= j / a.spec.mass * nz;
-				b.vel[0] += j / b.spec.mass * nx;
-				b.vel[2] += j / b.spec.mass * nz;
+				let (bounce, friction) = if traffic[0] || traffic[1] {
+					(car::TRAFFIC_RESTITUTION, car::TRAFFIC_FRICTION)
+				} else {
+					(car::RESTITUTION, car::CAR_FRICTION)
+				};
+				let j = -(1.0 + bounce) * rel / (a.give(qa, n, ma) + b.give(qb, n, mb));
+				// Their sides rub, as hard as the knock allows.
+				let rub = (-along(t) / (a.give(qa, t, ma) + b.give(qb, t, mb))).clamp(-friction * j, friction * j);
+				let push = [j * nx + rub * t[0], j * nz + rub * t[1]];
+				a.knock(qa, [-push[0], -push[1]], ma);
+				b.knock(qb, push, mb);
 			}
 			return (-rel).max(0.0);
 		}
@@ -1303,16 +1527,19 @@ fn pair_mut<T>(v: &mut [T], i: usize, j: usize) -> (&mut T, &mut T) {
 struct TrafficKind {
 	spec: CarSpec,
 	weight: i32,
+	flags: u32,
 }
 
 /// The stage's traffic (traffic.ini [Traffic Track <n>]: vehicles from CAR_CFG.INI
 /// [traffic] with weights, and how many may be about at once going the race's way
 /// (MAX_TRAFFIC_RIGHT) and against it (MAX_TRAFFIC_LEFT)). Cars appear on the drive map's
-/// lanes out of sight around the player and disappear again when left far behind.
+/// lanes at the edge of sight before the player and disappear again beyond it.
 #[derive(Default)]
 struct TrafficPlan {
 	kinds: Vec<TrafficKind>,
-	total_weight: i32,
+	/// traffic.ini RANDOM; without it the kinds come in turn, their weight being how many.
+	random: bool,
+	made: i32,
 	max_with: i32,
 	max_against: i32,
 }
@@ -1331,32 +1558,44 @@ impl TrafficPlan {
 			if f.is_empty() {
 				continue;
 			}
-			let entry = CarSpec::find(dir, "traffic", &f[0]);
-			let mut k = TrafficKind { spec: CarSpec::default(), weight: 1 };
+			// FUN_00413a10: [flag, ...] name, weight.
+			let name = &f[f.len().saturating_sub(2)];
+			let entry = CarSpec::find(dir, "traffic", name);
+			let mut k = TrafficKind { spec: CarSpec::default(), weight: 1, flags: 0 };
 			if entry < 0 || !k.spec.load(dir, "traffic", entry, 0, 0, 0, 0).is_empty() {
 				continue;
 			}
-			k.weight = (if f.len() > 1 { atoi(&f[1]) } else { 1 }).max(1);
-			self.total_weight += k.weight;
+			if f.len() > 1 {
+				k.weight = atoi(&f[f.len() - 1]);
+				k.flags = f[..f.len() - 2].iter().fold(0, |a, w| a | traffic_flag::named(w));
+			}
 			self.kinds.push(k);
 		}
+		self.random = ini.get_int(&sec, "RANDOM", 0) != 0;
 		self.max_with = ini.get_int(&sec, "MAX_TRAFFIC_RIGHT", 0);
 		self.max_against = ini.get_int(&sec, "MAX_TRAFFIC_LEFT", 0);
 	}
 
-	fn pick(&self, r: u32) -> Option<&CarSpec> {
-		if self.kinds.is_empty() {
-			return None;
-		}
-		let mut w = (r % self.total_weight as u32) as i32;
+	/// FUN_00413cf0.
+	fn pick(&mut self, r: u32) -> Option<&TrafficKind> {
+		let at = if self.random { (r % 100) as i32 } else { self.made + 1 };
+		self.made += 1;
+		let mut sum = 0;
 		for k in &self.kinds {
-			if w < k.weight {
-				return Some(&k.spec);
+			sum += k.weight;
+			if sum >= at {
+				return Some(k);
 			}
-			w -= k.weight;
 		}
-		Some(&self.kinds.last().unwrap().spec)
+		// More cars than the list has: round again.
+		self.made = 1;
+		self.kinds.first()
 	}
+}
+
+/// The drive map's nodes with a car on them.
+fn nodes_taken(racers: &[Racer]) -> Vec<i32> {
+	racers.iter().filter(|r| !r.hidden).map(|r| r.ai.node).collect()
 }
 
 fn load_model(track: &Track, meshes: &mut MeshCache, textures: &TextureManager, anim: &str) -> CarModel {
@@ -1374,8 +1613,27 @@ fn load_model(track: &Track, meshes: &mut MeshCache, textures: &TextureManager, 
 		frame(0, &mut model.body, &mut model.body_tex);
 		frame(1, &mut model.wheel, &mut model.wheel_tex);
 		frame(2, &mut model.windows, &mut model.windows_tex);
+		// The police cars' wheels are part of the body, and these frames only a sliver to
+		// fill the place (gen_anim.ini: dummy.d3d).
+		let dummy = |i: usize| f.get(i).is_some_and(|f| f.mesh.to_ascii_lowercase().starts_with("dummy"));
+		if dummy(1) {
+			model.wheel = None;
+		}
+		if dummy(2) {
+			model.windows = None;
+		}
 	}
 	model
+}
+
+/// Where a race's dice start: with the clock (FUN_004264b0, GetTickCount), so no two are alike.
+/// Testing: with A2_FAST always the same.
+fn luck() -> u32 {
+	if getenv("A2_FAST").is_some() {
+		return 0;
+	}
+	let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+	(now.map_or(0, |t| t.as_millis() as u32)).wrapping_mul(0x9e37_79b1)
 }
 
 fn random(rnd: &mut u32) -> u32 {
@@ -1383,21 +1641,11 @@ fn random(rnd: &mut u32) -> u32 {
 	*rnd >> 8
 }
 
-/// What the computer drivers steer round: the solid objects (not the buildings beside
-/// the road), and the heavy loose ones still standing.
-fn obstacle_of(m: &Mesh, pos: &[f32; 3], yaw_deg: f32) -> AiObstacle {
-	let yaw = yaw_deg * PI / 180.0;
-	let cy = yaw.cos();
-	let sy = yaw.sin();
-	let cx = (m.min[0] + m.max[0]) / 2.0;
-	let cz = (m.min[2] + m.max[2]) / 2.0;
-	AiObstacle {
-		x: pos[0] + cx * cy + cz * sy,
-		z: pos[2] - cx * sy + cz * cy,
-		yaw,
-		hx: (m.max[0] - m.min[0]) / 2.0,
-		hz: (m.max[2] - m.min[2]) / 2.0,
-	}
+/// A model's pickup radius (Mesh.c FUN_004bf5e0): the XZ half-diagonal of its bounds.
+fn mesh_radius_xz(m: &Mesh) -> f32 {
+	let hx = (m.max[0] - m.min[0]) / 2.0;
+	let hz = (m.max[2] - m.min[2]) / 2.0;
+	(hx * hx + hz * hz).sqrt()
 }
 
 fn mesh_radius(m: Option<&Rc<Mesh>>) -> f32 {
@@ -1424,35 +1672,75 @@ fn knock_fx(fx: &mut Effects, rc: &Racer, at: &[f32; 3], imp: f32, hurt: bool) {
 	}
 }
 
-/// The knock's sound (FUN_00427400), by its impulse against the player's threshold.
-fn knock_sound(sound: &mut RaceSound, min_player: f32, max_player: f32, imp: f32, wall: bool, since_last: f32) {
+/// The knock's sound (FUN_00427400), by its impulse against the car's threshold.
+fn knock_sound(sound: &mut RaceSound, rc: &Racer, imp: f32, wall: bool, since_last: f32) {
+	let (min, max) = if rc.player {
+		(rc.damage_model.min_player, rc.damage_model.max_player)
+	} else {
+		(rc.damage_model.min_imp, rc.damage_model.max_imp)
+	};
 	let rnd = KNOCK_RND.get().wrapping_mul(1103515245).wrapping_add(12345);
 	KNOCK_RND.set(rnd);
 	let two = if (rnd >> 16) & 1 != 0 { "2" } else { "1" };
-	if wall && imp < min_player / 3.0 && since_last < 0.3 {
-		sound.effect("SCHUUR", 1.0);
+	// A knock within 60 ms of the last counts as nothing (0x427041), yet is heard.
+	let imp = if since_last < 0.06 { 0.0 } else { imp };
+	if rc.player && wall && imp < min / 3.0 && since_last < 0.3 {
+		sound.effect("SCHUUR");
 	}
-	if imp < min_player / 3.0 {
-		return;
-	}
-	if imp < min_player {
-		sound.effect(&format!("SOFT_CAR_HIT{}", two), 1.0);
-	} else if imp < min_player + (min_player + max_player) / 2.0 {
-		sound.effect(&format!("MID_CAR_HIT{}", two), 1.0);
+	let how = if imp < min {
+		"SOFT"
+	} else if imp < min + (min + max) / 2.0 {
+		"MID"
 	} else {
-		sound.effect(&format!("HARD_CAR_HIT{}", two), 1.0);
-	}
+		"HARD"
+	};
+	sound.effect_at(&format!("{how}_CAR_HIT{two}"), &rc.car.pos, &rc.car.vel);
 }
 
-fn break_sound(sound: &mut RaceSound, rnd: &mut u32) {
+/// A piece coming off (FUN_00425800).
+fn break_sound(sound: &mut RaceSound, rnd: &mut u32, at: &[f32; 3], vel: &[f32; 3]) {
 	const NAMES: [&str; 4] = ["DAMAGE_GLASS", "DAMAGE_DOP", "DAMAGE_GLASS2", "DAMAGE_METALBAR"];
-	sound.effect(NAMES[(random(rnd) % 4) as usize], 1.0);
+	sound.effect_at(NAMES[(random(rnd) % 4) as usize], at, vel);
 }
 
-fn position_of(racers: &[Racer], who: usize) -> i32 {
+/// Whether a traffic car on drive node `node` honks at the player (FUN_004230d0,
+/// FUN_00423210): the player on one of the three nodes next along from it and heading
+/// against it (within 0x100 of half a turn of 0x1000), or on its own node and in front.
+fn honks_at(drive: &[DriveNode], node: i32, car: &Car, (pos, yaw, at): ([f32; 3], f32, i32)) -> bool {
+	if node < 0 || at < 0 {
+		return false;
+	}
+	if at == node {
+		return (pos[0] - car.pos[0]) * car.yaw.sin() + (pos[2] - car.pos[2]) * car.yaw.cos() > 0.0;
+	}
+	let next = |i: i32| drive.get(usize::try_from(i).ok()?).map(|d| d.next).filter(|&i| i >= 0);
+	let turn = (car.yaw - yaw).rem_euclid(2.0 * PI);
+	std::iter::successors(next(node), |&i| next(i)).take(3).any(|i| i == at) && (turn - PI).abs() < PI / 8.0
+}
+
+fn position_of(racers: &[Racer], who: usize, track: &Track) -> i32 {
+	let me = &racers[who];
 	let mut p = 1;
 	for (i, o) in racers.iter().enumerate() {
-		if i != who && o.racing() && o.score() > racers[who].score() {
+		if i == who || !o.racing() {
+			continue;
+		}
+		let ahead = if o.score() > me.score() {
+			true
+		} else if o.score() == me.score() {
+			// Equal progress: the other counts as ahead unless it is behind me
+			// along my chunk's way (FUN_00412130's dot test).
+			let n = track.road.chunks.len() as i32;
+			let c = ((me.car.chunk % n) + n) % n;
+			let a = track.road_centre(c);
+			let b = track.road_centre(c + 1);
+			let dx = o.car.pos[0] - me.car.pos[0];
+			let dz = o.car.pos[2] - me.car.pos[2];
+			(b[0] - a[0]) * dx + (b[2] - a[2]) * dz >= 0.0
+		} else {
+			false
+		};
+		if ahead {
 			p += 1;
 		}
 	}
@@ -1475,11 +1763,11 @@ struct Animated {
 	elapsed: f32,
 }
 
-/// The objects that play a sample (type 1, 0x4535d0): its etappe<n>.ini [Sounds] entry is
-/// the object's flags; it sounds from where it stands, all the while the player is
-/// near.
+/// The objects that play a sample (type 1, 0x4535d0), from where they stand, all the while
+/// the player is near.
 struct Ambient {
 	obj: usize,
+	/// a sample, or "#n": sound.ini's type n
 	file: String,
 	voice: i32,
 	/// a scripted object sounds from where it is (its index in the loose objects)
@@ -1496,14 +1784,17 @@ struct PathVehicle {
 	sound: Option<&'static str>,
 	voice: i32,
 	active: bool,
-	armed: bool,
 	f: f32,
+	/// How long the way takes it, s.
+	time: f32,
+	/// The helicopter's tail rotor.
+	tail: Option<(Rc<Mesh>, u32)>,
 }
 
 /// The pick-ups (TrackObject type 25, "Bonus item", run by bonus.dso's CBonus events):
 /// money, turbo oil, repairs, freezing the others, invulnerability, fast forward. Each
 /// is taken by driving through it (the two models' radii, across the ground), then
-/// fades for three seconds and comes back after a while (money never).
+/// shrinks away at once and comes back after a while (money never).
 struct Bonus {
 	obj: usize,
 	mesh: Option<Rc<Mesh>>,
@@ -1517,7 +1808,27 @@ impl Bonus {
 	const WAITING: i32 = 0;
 	const FADING: i32 = 1;
 	const GONE: i32 = 2;
+
+	/// Its size: pulsing while it waits (OnFramecall, only in that state: 0x451498), and
+	/// taken, 0.6 times itself every frame (bonus.dso DoDefault_OnFadeout, 0x45153b).
+	fn scale(&self, pulse: f32, clock: f32) -> f32 {
+		let at = if self.state == Bonus::WAITING { clock } else { self.taken };
+		let size = 1.0 + pulse * (PI * at).sin();
+		if self.state == Bonus::WAITING { size } else { size * 0.6f32.powf((clock - self.taken) * ORIGINAL_FPS) }
+	}
 }
+
+/// The time a frame counts for (Tmg_main.cpp FUN_004a6700, FUN_004a6800): the last four
+/// frames' own times, newest first, weighted, and a tenth of a second at most: below 10 fps
+/// the race runs in slow motion.
+fn smooth_frame(times: &[f32; 4]) -> f32 {
+	(times[0] * 0.5 + times[1] * 0.25 + times[2] * 0.125 + times[3] * 0.125).min(0.1)
+}
+
+/// The frame rate taken for what the original does once a frame. The original has no limit
+/// of its own: it draws as fast as it can, a frame per refresh of the screen at most (its
+/// Flip waits, 0x2c with DDFLIP_WAIT).
+const ORIGINAL_FPS: f32 = 30.0;
 
 struct BonusKind {
 	anim: &'static str,
@@ -1603,46 +1914,100 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		(if opt.difficulty >= 0 { opt.difficulty } else { gi.get_int("OPTIONS", "Difficulty", 1) }).clamp(0, 2);
 	let mut police_rules = PoliceRules::default();
 	police_rules.load(data_dir, opt.stage, difficulty);
-	let mut catch_up_speed = 70.0f32;
-	let mut catch_up_close = [20.0f32, 5.0];
-	let mut catch_up_far = [50.0f32, 35.0];
-	let mut catch_up_close_chunks = [15i32, 20];
-	let mut catch_up_far_chunks = 40;
+	// The speeds are a quarter of the ini's numbers, in m/s (Gm_ini.cpp).
+	let mut catch_up =
+		CatchUp { speed: 17.5, close: [5.0, 1.25], far: [12.5, 8.75], close_chunks: [15, 20], far_chunks: 40 };
+	let mut steer_law: Option<SteerLaw> = None;
 	{
 		let mut inn = IniFile::default();
 		let ip = find_file_ci(data_dir, "intel.ini");
 		if !ip.is_empty() && inn.load(&ip) {
-			catch_up_speed = inn.get_int("GENERAL", "CatchUpSpeed", 70) as f32;
-			catch_up_close[0] = inn.get_int("GENERAL", "CatchUpCloseEasy", 20) as f32;
-			catch_up_close[1] = inn.get_int("GENERAL", "CatchUpCloseNormal", 5) as f32;
-			catch_up_far[0] = inn.get_int("GENERAL", "CatchUpFarEasy", 50) as f32;
-			catch_up_far[1] = inn.get_int("GENERAL", "CatchUpFarNormal", 35) as f32;
-			catch_up_close_chunks[0] = inn.get_int("GENERAL", "CatchUpCloseChunkEasy", 15);
-			catch_up_close_chunks[1] = inn.get_int("GENERAL", "CatchUpCloseChunkNormal", 20);
-			catch_up_far_chunks = inn.get_int("GENERAL", "CatchUpFarChunk", 40);
+			let speed = |key: &str, def: i32| inn.get_int("GENERAL", key, def) as f32 * 0.25;
+			catch_up.speed = speed("CatchUpSpeed", 70);
+			catch_up.close = [speed("CatchUpCloseEasy", 20), speed("CatchUpCloseNormal", 5)];
+			catch_up.far = [speed("CatchUpFarEasy", 50), speed("CatchUpFarNormal", 35)];
+			catch_up.close_chunks[0] = inn.get_int("GENERAL", "CatchUpCloseChunkEasy", 15);
+			catch_up.close_chunks[1] = inn.get_int("GENERAL", "CatchUpCloseChunkNormal", 20);
+			catch_up.far_chunks = inn.get_int("GENERAL", "CatchUpFarChunk", 40);
+			let sec = "STEERING BEHAVIOR";
+			let law = SteerLaw {
+				min: inn.get_float(sec, "MinAngle", 0.0) as f32,
+				max: inn.get_float(sec, "MaxAngle", 0.0) as f32,
+				factor: inn.get_float(sec, "SteerFactor", 0.0) as f32,
+			};
+			if law.max > 0.0 && law.factor > 0.0 {
+				steer_law = Some(law);
+			}
 		}
 	}
-	let mut supercop_front = 12;
-	let mut supercop_rear = 8;
+	// intel.ini [RACER PENALTIES]: AI racers' top speed and max RPM are scaled by
+	// league (Car_main.cpp).
+	let (mut speed_penalty, mut rpm_penalty) = ([90.0f32, 120.0, 200.0], [115.0f32, 80.0, 50.0]);
+	{
+		let mut inn = IniFile::default();
+		let ip = find_file_ci(data_dir, "intel.ini");
+		if !ip.is_empty() && inn.load(&ip) {
+			let keys = ["Easy", "Normal", "Hard"];
+			for i in 0..3 {
+				speed_penalty[i] =
+					inn.get_int("RACER PENALTIES", &format!("MaxSpeedPenalty{}", keys[i]), speed_penalty[i] as i32)
+						as f32;
+				rpm_penalty[i] =
+					inn.get_int("RACER PENALTIES", &format!("MaxRPMPenalty{}", keys[i]), rpm_penalty[i] as i32) as f32;
+			}
+		}
+	}
+	// opponent.ini [Level <league>] DISTANCE01..: the most a racer may be ahead of the
+	// one behind it, by place.
+	let mut distances: Vec<i32> = Vec::new();
+	{
+		let sec = format!("Level {}", opt.league);
+		for j in 0..10 {
+			let v = opp.get_int(&sec, &format!("DISTANCE{}{}", j, j + 1), -1);
+			if v < 0 {
+				break;
+			}
+			distances.push(v);
+		}
+	}
 	let mut supercop_cheat_far = 10;
 	let mut supercop_cheat_put = 4;
 	let mut supercop_cheat = true;
+	let mut supercop_law = SupercopLaw {
+		max_corner_speed: 100.0 / 3.6,
+		risk: 1.0,
+		stay_in_lane: 220.0,
+		biases: [1, 1, 1],
+		..Default::default()
+	};
 	{
 		let mut bi = IniFile::default();
 		let bp = find_file_ci(data_dir, "behavior.ini");
 		if !bp.is_empty() && bi.load(&bp) {
 			let b = bi.get_or(&format!("Track {} Behaviors", opt.stage), "Supercop0", "Default");
 			let get = |k: &str, def: i32| bi.get_int(&b, k, bi.get_int("Default", k, def));
-			supercop_front = get("FrontVisibilityRange", 12);
-			supercop_rear = get("RearVisibilityRange", 8);
 			supercop_cheat = get("Cheat", 1) != 0;
 			supercop_cheat_far = get("CheatThreshHoldDistance", 10);
 			supercop_cheat_put = get("CheatReplaceDistance", 4);
+			supercop_law.max_corner_speed = get("MaxCornerSpeed", 100) as f32 / 3.6;
+			supercop_law.acceleration = get("Acceleration", 0) as f32 * 0.01;
+			supercop_law.risk = get("Risk", 100) as f32 * 0.01;
+			supercop_law.patrol_speed = get("PatrolSpeed", 30) as f32 / 3.6;
+			supercop_law.aggression = get("Aggression", 100) as f32 * 0.01;
+			supercop_law.handbrake_bias = get("HandbrakeSlowDownBias", 70) as f32 * 0.01;
+			supercop_law.overtake_bash = get("OvertakeBashFrequency", 80);
+			supercop_law.megaphone = get("MegaphoneFrequency", 0);
+			supercop_law.stay_in_lane = get("StayInLaneDistance", 220) as f32;
+			let list = bi.get_or(&b, "BehaviorBiases", &bi.get_or("Default", "BehaviorBiases", "1,1,1"));
+			for (to, v) in supercop_law.biases.iter_mut().zip(split_fields(&list, ',')) {
+				*to = atoi(&v).max(0) as u32;
+			}
 		}
 	}
-	let mut cop_rnd: u32 = 777;
+	let luck = luck();
+	let mut cop_rnd: u32 = 777 ^ luck;
 	// Testing: A2_RIVALS=0 races alone.
-	let mut rivals = FIELD - 1;
+	let mut rivals = if opt.opponents { FIELD - 1 } else { 0 };
 	if let Some(rv) = getenv("A2_RIVALS") {
 		rivals = atoi(&rv).clamp(0, FIELD - 1);
 	}
@@ -1667,12 +2032,15 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				if player { opt.tyres } else { 0 },
 				if player { opt.abs } else { 0 },
 			);
-			// opponent.ini [Racer <n> Level <difficulty>] <stage>= behaviour, skill, ...
-			let b =
-				split_fields(&opp.get(&format!("Racer {} Level {}", entry, difficulty), &opt.stage.to_string()), ',');
-			rc.ai.skill = if player { 1.0 } else { skill_factor(if b.len() > 1 { &b[1] } else { "NORMAL" }) };
-			rc.base_skill = rc.ai.skill;
-			rc.irritating = !b.is_empty() && b[0] == "IRRITATING";
+			if !player {
+				rc.manners = manners(&opp, racers.len() as i32 - 1, opt.league, opt.stage);
+			}
+			rc.ai.corner = if player { 1.0 / 19.0 } else { rc.manners.corner };
+			if !player {
+				let li = opt.league.clamp(0, 2) as usize;
+				rc.car.spec.top_speed *= speed_penalty[li] / 100.0;
+				rc.car.spec.max_rpm *= rpm_penalty[li] / 100.0;
+			}
 			racers.push(rc);
 		}
 		i += 1;
@@ -1725,32 +2093,18 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			world.add_mesh(&m, &o.pos, &o.rot, o.chunk);
 		}
 	}
-	let world = world;
 	let mut loose = LooseObjects::default();
 	loose.build(&track, &mut meshes, &textures, data_dir);
+	loose.add_unmovable(&mut world, &track);
 	let mut animated: BTreeMap<usize, Animated> = BTreeMap::new();
 	let mut light_step = 0usize;
 	let mut lights_red;
 	let mut light_time = 0.0f32;
 	let mut ambients: Vec<Ambient> = Vec::new();
-	{
-		let mut si = IniFile::default();
-		let sp = find_file_ci(data_dir, &(track.info.file.clone() + ".ini"));
-		if !sp.is_empty() && si.load(&sp) {
-			for (oi, o) in track.objects.iter().enumerate() {
-				if o.r#type != 1 {
-					continue;
-				}
-				let f = split_fields(&si.get("Sounds", &o.flags.to_string()), ',');
-				if f.is_empty() || f[0].is_empty() {
-					continue;
-				}
-				let file = match f[0].rfind(['\\', '/']) {
-					None => f[0].clone(),
-					Some(b) => f[0][b + 1..].to_string(),
-				};
-				ambients.push(Ambient { obj: oi, file, voice: 0, moved: None });
-			}
+	// Objects of type 1 sound as the sound.ini type whose number their flags are (0x454170).
+	for (oi, o) in track.objects.iter().enumerate() {
+		if o.r#type == 1 {
+			ambients.push(Ambient { obj: oi, file: format!("#{}", o.flags), voice: 0, moved: None });
 		}
 	}
 	for (li, l) in loose.list.iter().enumerate() {
@@ -1764,23 +2118,6 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			&& !t.frames.is_empty()
 		{
 			animated.insert(oi, Animated { frames: t.frames.clone(), step: 0, elapsed: 0.0 });
-		}
-	}
-	let mut solid_obstacles: Vec<AiObstacle> = Vec::new();
-	for o in &track.objects {
-		if o.r#type != 5 && o.r#type != 14 && o.r#type != 15 && o.r#type != 17 {
-			continue;
-		}
-		let f = track.animation(&o.animation);
-		let m = match f {
-			Some(f) if !f.is_empty() => meshes.get(&f[0].mesh),
-			_ => None,
-		};
-		if let Some(m) = m
-			&& m.max[0] - m.min[0] < 400.0
-			&& m.max[2] - m.min[2] < 400.0
-		{
-			solid_obstacles.push(obstacle_of(&m, &o.pos, o.rot[1]));
 		}
 	}
 	let mut r = Renderer::new(&textures);
@@ -1802,7 +2139,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			if sys_gl_begin_frame().is_none() {
 				return;
 			}
-			hud.overlay.begin();
+			hud.overlay.begin_flat();
 			if wait_tex != 0 {
 				r.bind(wait_tex);
 				glDisable(GL_ALPHA_TEST);
@@ -1868,6 +2205,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 	let sky: Option<&Vec<AnimFrame>> = track.animation("sky");
 	for rc in racers.iter_mut() {
 		rc.model = load_model(&track, &mut meshes, &textures, &rc.car.spec.animation);
+		rc.car.spec.hull = rc.model.hull();
+		rc.car.spec.bumpers = rc.model.bumpers();
+		rc.car.spec.corners = rc.model.corners();
 	}
 	let mut traffic = TrafficPlan::default();
 	if gi.get_int("OPTIONS", "Traffic", 1) != 0 {
@@ -1884,8 +2224,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		let m = load_model(&track, &mut meshes, &textures, &k.spec.animation);
 		models.insert(k.spec.animation.clone(), m);
 	}
-	let mut rnd: u32 = 12345;
-	let mut next_spawn = 0.0f32;
+	let mut rnd: u32 = 12345 ^ luck;
 	let mut keys = Keys::default();
 	keys.load(data_dir);
 	{
@@ -1905,15 +2244,20 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		}
 	}
 	let mut sound = RaceSound::default();
-	sound.load(data_dir, rcs, opt.car);
-	sound.volumes(opt.music_volume, opt.sfx_volume);
-	sound.start_music(track.info.music);
-	let mut said_go = false;
+	{
+		// The car's type (0x44c40b, 0x41aa80).
+		let set = racers[0].car.spec.r#type;
+		sound.load(data_dir, rcs, set);
+		let places: Vec<i32> = track.road.chunks.iter().flat_map(|c| [c.a, c.b]).map(|t| t - 48).collect();
+		let places: Vec<i32> = (0..10).filter(|p| places.contains(p)).collect();
+		sound.load_radio(set, opt.stage, &places, sys_ticks() as u32);
+		sound.load_taunts(opt.car, rivals, sys_ticks() as u32);
+	}
+	sound.volumes(opt.music_volume, opt.sfx_volume, opt.police_volume);
+	let tune = sound.start_music(opt.last_tune);
 	let mut said_finish = false;
 	let mut said_engines = false;
-	let mut last_gear = 1;
 	let mut slip_voice = 0;
-	let mut last_count = 4;
 	let mut laps = if opt.laps > 0 { opt.laps } else { gi.get_int("OPTIONS", "Nrlaps", 2) };
 	// Testing: A2_LAPS=<n> overrides the number of laps.
 	if let Some(lp) = getenv("A2_LAPS") {
@@ -1977,9 +2321,22 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			racers[i].car.place(&world, &track, grid_chunk, if slot % 2 != 0 { 22.0 } else { -22.0 });
 		}
 		let chunk = racers[i].car.chunk;
-		racers[i].rules.begin(n, start_line, track.find_trigger(14), laps, chunk);
+		racers[i].rules.begin(
+			n,
+			start_line,
+			track.find_trigger(14),
+			track.find_trigger(15),
+			laps,
+			track.info.city,
+			chunk,
+		);
 		let safe = Safe { pos: racers[i].car.pos, yaw: racers[i].car.yaw, time: 0.0 };
 		racers[i].safe.push(safe);
+	}
+	let triggers: Vec<[i32; 2]> = track.road.chunks.iter().map(|c| [c.a, c.b]).collect();
+	// FUN_004133b0: the zone each racer starts in.
+	for rc in racers.iter_mut() {
+		rc.zone_limit = police_rules.zone_limit(zone_at(&triggers, rc.car.chunk, false)).unwrap_or(0.0);
 	}
 	let field_size = racers.len() as i32;
 	let mut damage_table = DamageTable::default();
@@ -2020,7 +2377,11 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		}
 		cop.police = Racer::WAITING;
 		cop.supercop = o.r#type == 28;
+		cop.ai.race_lanes = Some(node_with.clone());
 		cop.model = load_model(&track, &mut meshes, &textures, &cop.car.spec.animation);
+		cop.car.spec.hull = cop.model.hull();
+		cop.car.spec.bumpers = cop.model.bumpers();
+		cop.car.spec.corners = cop.model.corners();
 		cop.car.place_at(&world, &o.pos, o.rot[1] * PI / 180.0);
 		cop.rules.phase = RaceRules::RACING;
 		racers.push(cop);
@@ -2039,7 +2400,13 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		}
 		cop.police = Racer::WAITING;
 		cop.model = load_model(&track, &mut meshes, &textures, &cop.car.spec.animation);
+		cop.car.spec.hull = cop.model.hull();
+		cop.car.spec.bumpers = cop.model.bumpers();
+		cop.car.spec.corners = cop.model.corners();
 		cop.path = Some(pi);
+		cop.ai.race_lanes = Some(node_with.clone());
+		// FUN_00413520: it sets off for the second point.
+		cop.ai.path = Some((Rc::new(pa.points.iter().map(|p| [p.x, p.y, p.z]).collect()), 1, pa.speed));
 		let (p0, yaw0) = pa.at(0.0);
 		cop.car.place_at(&world, &p0, yaw0);
 		cop.hidden = true;
@@ -2058,8 +2425,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			sound: None,
 			voice: 0,
 			active: false,
-			armed: true,
 			f: 0.0,
+			time: pa.time,
+			tail: None,
 		};
 		let anim: Option<&str> = match pa.r#type {
 			Path::BOAT => Some("e00_rond"),
@@ -2067,12 +2435,18 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				v.sound = Some("TRAIN");
 				Some("C_TREIN")
 			}
-			Path::HELICOPTER => Some("C_HELI"),
+			Path::HELICOPTER => {
+				v.sound = Some("HELI"); // 0x463be3
+				Some("C_HELI")
+			}
 			Path::PLANE => {
 				v.sound = Some("PLANE");
 				Some("a_VLIEGT")
 			}
-			Path::RANDOM_TRAFFIC => None,
+			Path::RANDOM_TRAFFIC => {
+				v.sound = Some("HOOG4"); // pth_trfc.cpp
+				None
+			}
 			_ => continue,
 		};
 		if let Some(anim) = anim {
@@ -2089,9 +2463,40 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				v.rotor = meshes.get(&rf[0].mesh);
 				v.rotor_tex = textures.get(&rf[0].texture);
 			}
+			if pa.r#type == Path::HELICOPTER
+				&& let Some(f) = track.animation("C_SBLADE").and_then(|a| a.first())
+			{
+				v.tail = meshes.get(&f.mesh).map(|m| (m, textures.get(&f.texture)));
+			}
 		}
 		vehicles.push(v);
 	}
+	// The last lap each path ran in; the roads traffic leaves by, the side of the road each
+	// is on (FUN_004151f0) and whether a car is on it.
+	let mut path_ran: Vec<i32> = vec![0; paths.len()];
+	let mut path_chunk = -1;
+	let exits: Vec<(usize, bool)> = paths
+		.iter()
+		.enumerate()
+		.filter(|(_, pa)| {
+			(pa.r#type == Path::EXIT_TRAFFIC || pa.r#type == Path::EXIT_TRAFFIC_ALWAYS)
+				&& pa.start != 0
+				&& !pa.points.is_empty()
+		})
+		.map(|(pi, pa)| {
+			let (p, _) = pa.at(0.0);
+			let nearest = |with: bool| {
+				(0..track.drive.len())
+					.filter(|&i| node_chunk[i] == pa.start && node_with[i] == with)
+					.map(|i| {
+						let q = &track.drive[i].pos;
+						(q[0] - p[0]) * (q[0] - p[0]) + (q[2] - p[2]) * (q[2] - p[2])
+					})
+					.fold(f32::MAX, f32::min)
+			};
+			(pi, nearest(true) < nearest(false))
+		})
+		.collect();
 	let mut bonuses: Vec<Bonus> = Vec::new();
 	for (oi, o) in track.objects.iter().enumerate() {
 		if o.r#type != 25 {
@@ -2105,7 +2510,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			b.tex = textures.get(&frames[0].texture);
 		}
 		if let Some(m) = &b.mesh {
-			b.radius = (m.max[0] - m.min[0]).max(m.max[2] - m.min[2]) / 2.0;
+			b.radius = mesh_radius_xz(m);
 		}
 		bonuses.push(b);
 	}
@@ -2129,6 +2534,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 	fx.sfx_tex = textures.get("s_sfx.pcx");
 	let shadow_tex = textures.get("s_shadow.pcx");
 	// game.ini [GFX OPTIONS] alpha_blending: off, no blended shadows.
+	let visible = gi.get_int("OPTIONS", "visiblechunks", camera::VISIBLE_CHUNKS).max(camera::VISIBLE_LEAST);
+	// game.ini [OPTIONS] fog, off as shipped: on, every other race has it (FUN_0043d3c0).
+	let fog = gi.get_int("OPTIONS", "fog", 0) != 0 && random(&mut rnd) & 1 != 0;
 	let alpha_on = gi.get_int("GFX OPTIONS", "alpha_blending", 1) != 0;
 	fx.smoke_tex = textures.get("L1RACER3.PCX");
 	if let Some(f) = track.animation("Par_Damage") {
@@ -2173,7 +2581,6 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		scenery_triggers.push(SceneryTrigger { obj: oi, kind, radius, touching: false });
 	}
 	let car_radius = mesh_radius(racers[0].model.body.as_ref());
-	let mut smoke_clock = 0.0f32;
 	let mut tyre_clock = 0.0f32;
 	let mut beacon: Option<Rc<Mesh>> = None;
 	let mut beacon_tex = 0u32;
@@ -2201,52 +2608,68 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		time_limit = checkpoint_time;
 	}
 	let mut ticked = -1;
-	let player_min_imp = racers[0].damage_model.min_player;
-	let player_max_imp = racers[0].damage_model.max_player;
 	let mut money = opt.money.max(0);
 	let mut turbo = opt.turbo.clamp(0.0, 100.0);
 	let mut turbo_on = false;
-	let mut turbo_voice = 0;
-	let mut turbo_tick = 0.0f32;
+	let mut turbo_heard = false;
+	let mut turbo_tick = 0.1f32;
+	// The steering keys' actions, left and right.
+	let mut steer_keys = [0.0f32; 2];
+	let mut pedals = [0.0f32; 2];
 	let mut freeze_left = 0.0f32;
 	let mut fast_left = 0.0f32;
-	let mut fov = 60.0f32;
-	let mut fov_target = 60.0f32;
-	let mut message = String::new();
-	let mut message_time = 0.0f32;
-	let mut flashes = 0;
-	let mut flash_message = 0.0f32;
-	let mut flashed: Vec<bool> = vec![false; radar_traps.len()];
+	// The three timers' lengths (0x451640, 0x4516d0, 0x451760): another pick-up while one
+	// runs starts it again with its seconds added to the length.
+	let (mut invulnerable_len, mut freeze_len, mut fast_len) = (0.0f32, 0.0f32, 0.0f32);
+	let restart = |len: &mut f32, left: f32, add: f32| -> f32 {
+		*len = if left > 0.0 { *len + add } else { add };
+		*len
+	};
+	let mut fov = camera::FOV;
+	let mut fov_target = camera::FOV;
+	let mut place = 0;
+	// ev_flits.cpp: the road's triggers of type 1 are what flashes (0x457880), over the
+	// limit of the last zone the player drove into, 70 at the start (0x457820).
+	let mut flits_triggers = triggers.clone();
+	let mut flits_limit = 70;
+	let mut flits_chunk = racers[0].car.chunk;
 	let mut trap_down: Vec<bool> = vec![false; radar_traps.len()];
-	let mut catches = 0;
 	let mut laps_seen = 0usize;
 	let mut lap_record = opt.record_lap;
 	let mut pad_turbo;
-	let mut horn_voice = 0;
-	// the warning's interlude, s
-	let mut warning_left = 0.0f32;
-	let mut warning_cop: Option<usize> = None;
-	let mut stuck_time = 0.0f32;
-	let mut wrong_time = 0.0f32;
+	let mut reset_at: Option<u32> = None;
 	let reset_wait = gi.get_int("PLAYER", "RESETWAITTIME", 10) as f32;
 	let mut comm_chunk = -1;
-	let mut comm_start_said = false;
-	let mut comm_finish_said = false;
-	let mut comm_damage_said = false;
 	let mut cam = {
 		let car = &racers[0].car;
-		[car.pos[0] - car.yaw.sin() * 60.0, car.pos[1] + 25.0, car.pos[2] - car.yaw.cos() * 60.0]
+		let (right, up, fwd) = car.axes();
+		camera::Follow::new(&camera::Subject { pos: car.pos, right, up, fwd, vel: car.vel }, opt.car)
 	};
-	// 0 chase, 1 driver, 2 and 3 beside and in front of the car (looking at it).
+	sound.listen(&cam.eye, &racers[0].car.pos);
+	// 0 chase, 1 driver, 2 and 3 beside and in front of the car (looking at it), 4 the
+	// original's view from the front, 5 its high one straight behind the car.
 	let mut camera = 0;
+	// 0x43ab70: at the finish the camera stands 40 over the chunk three ahead.
+	let mut finish_eye: Option<[f32; 3]> = None;
 	let mut last = sys_ticks();
 	let mut acc = 0.0f32;
+	let mut frame_times = [0.1f32; 4];
 	// Testing: A2_TRACE=1 prints the car's state every second.
 	let trace_env = getenv("A2_TRACE");
 	let trace = trace_env.as_deref().is_some_and(|t| !t.is_empty() && !t.starts_with('0'));
 	let mut clock = 0.0f32;
 	let mut next_trace = 1.0f32;
+	// How long the camera has gone round the car at the end, s.
+	let mut orbit = 0.0f32;
 	let race_limit = getenv("A2_RACE_LIMIT").map_or(0.0, |s| atof(&s) as f32);
+	// Testing: A2_FAST=<n> races as fast as the machine can, in frames of 13 to 20 ms by
+	// the race's own clock, drawing one in 60. n picks which: the same n, the same race.
+	let mut fast = getenv("A2_FAST").map(|s| atoi(&s) as u32).filter(|&n| n > 0);
+	let mut undrawn = 0;
+	for rc in &mut racers {
+		rc.ai.seed(luck);
+	}
+	comm.seed(luck);
 	let mut inp = SysInput::default();
 	while !sys_quit_requested() {
 		sys_poll(&mut inp);
@@ -2267,42 +2690,61 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				hud.requestor = 0;
 			}
 			inp.key = KEY_NONE;
-		} else if key == KEY_ESCAPE && phase0 != RaceRules::RACING && phase0 != RaceRules::COUNTDOWN {
-			break; // the race is over anyway
-		} else if key == KEY_ESCAPE {
+		} else if key == KEY_ESCAPE && (phase0 == RaceRules::RACING || phase0 == RaceRules::COUNTDOWN) {
 			hud.requestor = 2;
 			inp.key = KEY_NONE;
-		} else if is_key('p') || is_key('P') {
+		} else if (is_key('p') || is_key('P')) && (phase0 == RaceRules::RACING || phase0 == RaceRules::COUNTDOWN) {
 			hud.requestor = 1;
 			inp.key = KEY_NONE;
 		}
 		let is_key = |c: char| inp.key == c as i32;
-		// game.ini [PLAYER] RESETWAITTIME: stuck that long, Enter puts the car back.
-		if inp.key == KEY_ENTER && hud.reset_prompt {
-			racers[0].respawn(&world, clock, &track);
-			stuck_time = 0.0;
+		// Gm_main.cpp FUN_0044cf90: Enter puts the car back on the road, at most once in 5 s
+		// (FUN_0040e5a0).
+		if inp.key == KEY_ENTER
+			&& phase0 == RaceRules::RACING
+			&& reset_at.is_none_or(|at| sys_ticks().wrapping_sub(at) > 5000)
+		{
+			reset_at = Some(sys_ticks());
+			let busy = nodes_taken(&racers);
+			racers[0].respawn(&world, clock, &track, &busy);
+			hud.say(TXT_RESET_DONE, "");
 		}
-		// Gm_main.cpp's cheats: Ctrl + Space with T, 100 s on the clock (EXTRA TIJD);
-		// with I, invincible (INVINCIBLE) or not.
-		if keyispressed(17) && keyispressed(32) && (is_key('t') || is_key('T')) && time_limit > 0.0 {
-			time_limit = racers[0].rules.time + 100.0;
-			message = hud.lang.get(TXT_EXTRA_TIME, "EXTRA TIJD");
-			message_time = 3.0;
+		// ... and the cheats: Ctrl + Space with T, on a highway, 100 s on the clock (EXTRA
+		// TIJD); with I, invincible from then on.
+		if keyispressed(17) && keyispressed(32) && (is_key('t') || is_key('T')) && !track.info.city {
+			if time_limit > 0.0 {
+				time_limit = racers[0].rules.time + 100.0;
+			}
+			hud.say(TXT_EXTRA_TIME, "EXTRA TIJD");
 			inp.key = KEY_NONE;
 		}
 		let is_key = |c: char| inp.key == c as i32;
 		if keyispressed(17) && keyispressed(32) && (is_key('i') || is_key('I')) {
-			cheat_invincible = !cheat_invincible;
-			if cheat_invincible {
-				message = hud.lang.get(TXT_INVINCIBLE, "INVINCIBLE");
-				message_time = 3.0;
-			}
+			cheat_invincible = true;
+			hud.say(TXT_INVINCIBLE, "INVINCIBLE");
 			inp.key = KEY_NONE;
 		}
 		let is_key = |c: char| inp.key == c as i32;
 		if is_key('c') || is_key('C') {
 			camera = (camera + 1) % 4;
 		}
+		// FUN_00438670's keys: 1 the car's own view (mode [PLAYER] CAR + 5), 2 high behind,
+		// 4 the driver's, 6 to 0 modes 6 to 10; 3 (below) looks back while held; 5 is not
+		// read. Only while driving, not at the lights. C is the port's.
+		let is_key = |c: char| phase0 == RaceRules::RACING && is_key(c);
+		if is_key('1') {
+			camera = 0;
+		} else if is_key('2') {
+			camera = 5;
+		} else if is_key('4') {
+			camera = 1;
+		}
+		for (key, mode) in [('6', 6), ('7', 7), ('8', 8), ('9', 9), ('0', 10)] {
+			if is_key(key) {
+				camera = mode;
+			}
+		}
+		let is_key = |c: char| inp.key == c as i32;
 		if is_key('d') || is_key('D') {
 			overlay_detail += 1;
 			if overlay_detail > 1 {
@@ -2310,17 +2752,18 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			}
 		}
 		hud.shown = !overlay_off && overlay_detail > 0;
-		if is_key('r') || is_key('R') {
-			racers[0].respawn(&world, clock, &track);
-		}
 		if autopilot && clock > autopilot_until {
 			autopilot = false;
 		}
 		let now = sys_ticks();
-		let mut frame_dt = (now.wrapping_sub(last) as f32 / 1000.0).min(0.1);
-		if warning_left > 0.0 && hud.requestor == 0 {
-			warning_left -= frame_dt;
-			frame_dt = 0.0;
+		frame_times.rotate_right(1);
+		frame_times[0] = now.wrapping_sub(last) as f32 / 1000.0;
+		if let Some(rnd) = &mut fast {
+			frame_times[0] = 0.013 + (random(rnd) % 71) as f32 * 0.0001;
+		}
+		let mut frame_dt = smooth_frame(&frame_times);
+		if hud.requestor == 0 {
+			hud.game_text_age += frame_dt;
 		}
 		if hud.requestor != 0 {
 			frame_dt = 0.0;
@@ -2340,7 +2783,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				let left = (time_limit - rules.time) as i32;
 				if left < 6 && left != ticked && rules.time < time_limit {
 					ticked = left;
-					sound.effect("TIME_TICK", 1.0);
+					sound.effect("TIME_TICK");
 				}
 			}
 			if time_limit > 0.0 && rules.time > time_limit && rules.phase == RaceRules::RACING {
@@ -2352,37 +2795,31 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				rules.phase = RaceRules::FINISHED;
 				rules.finished_at = 14.0;
 			}
-			// "DRUK 'SPATIE' OM VERDER TE GAAN"
-			if (rules.phase == RaceRules::FINISHED
-				|| rules.phase == RaceRules::ARRESTED
-				|| rules.phase == RaceRules::TIME_UP
-				|| rules.phase == RaceRules::TOTAL_LOSS)
-				&& (rules.finished_at > 15.0 || inp.key == KEY_SPACE || inp.key == KEY_ENTER)
+			// "DRUK 'SPATIE' OM VERDER TE GAAN": the race stays until a key (0x43ac80, 0x43bd60).
+			let wait = match rules.phase {
+				RaceRules::FINISHED => Some(END_WAIT_FINISH),
+				RaceRules::TIME_UP | RaceRules::TOTAL_LOSS => Some(END_WAIT_LOST),
+				_ => None,
+			};
+			if let Some(wait) = wait
+				&& rules.finished_at >= wait
+				&& (matches!(inp.key, KEY_ESCAPE | KEY_SPACE | KEY_ENTER)
+					// Testing: a run without a driver ends by itself.
+					|| ((autopilot || race_limit > 0.0) && rules.finished_at > 15.0))
 			{
 				break;
 			}
 
 			// The engines starting with the countdown (0x43c380: START_ENGINES; car_snd.ini
-			// Start), its beeps, the start.
+			// Start). Nothing else sounds at the lights.
 			if rules.phase == RaceRules::COUNTDOWN && !said_engines {
 				said_engines = true;
-				sound.effect("START_ENGINES", 1.0);
-				if !sound.start_name.is_empty() {
-					let s = sound.start_name.clone();
-					sound.effect(&s, 1.0);
-				}
-			}
-			if rules.phase == RaceRules::COUNTDOWN && (rules.countdown as i32) + 1 < last_count {
-				last_count = rules.countdown as i32 + 1;
-				sound.effect("POSITION_SWITCH", 1.0);
+				sound.effect("START_ENGINES");
+				sound.start_engine();
 			}
 			if rules.phase == RaceRules::FINISHED && !said_finish {
-				sound.effect("FINISH_JUICHEN", 1.0);
+				sound.effect("FINISH_JUICHEN");
 				said_finish = true;
-			}
-			if rules.phase == RaceRules::RACING && !said_go {
-				sound.effect("GO", 1.0);
-				said_go = true;
 			}
 		}
 
@@ -2395,36 +2832,39 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			..Default::default()
 		};
 		let mut horn_now = keyispressed(keys.horn);
-		// A joystick, joypad or wheel as well (input.cpp): the stick's travel to the power
-		// of SENSITIVITY (more: livelier near the middle), a dead zone in the middle.
+		// input.cpp FUN_0046f530: a joystick or joypad steers as far as it is pushed, its
+		// pedals all or nothing. FUN_0046f960: a wheel's steering is scaled by its
+		// sensitivity, and its pedals work against each other. Neither is smoothed.
 		pad_turbo = false;
 		if opt.device != 0 {
+			player_in.steer = steer_ramp(&mut steer_keys, keyispressed(keys.left), keyispressed(keys.right), frame_dt);
 			let pad = sys_pad();
 			if pad.present {
 				let sens = (if opt.sensitivity >= 0 { opt.sensitivity } else { keys.sensitivity }).clamp(0, 100) as f32;
-				let sx = if pad.steer.abs() < 0.08 { 0.0 } else { pad.steer };
-				let shaped = (if sx < 0.0 { -1.0 } else { 1.0 }) * sx.abs().powf(2.0 - 1.5 * sens / 100.0);
+				let shaped = if opt.device == 3 {
+					(pad.steer / (((100.0 - sens) + 25.0) * 0.04)).clamp(-1.0, 1.0)
+				} else {
+					pad.steer.clamp(-1.0, 1.0)
+				};
 				if shaped.abs() > player_in.steer.abs() {
 					player_in.steer = shaped;
 				}
-				player_in.throttle = player_in.throttle.max(pad.throttle);
-				player_in.brake = player_in.brake.max(pad.brake);
+				let (throttle, brake) = pad_pedals(opt.device, pad.throttle, pad.brake);
+				player_in.throttle = player_in.throttle.max(throttle);
+				player_in.brake = player_in.brake.max(brake);
 				pad_turbo = pad.button[0];
 				player_in.handbrake = player_in.handbrake || pad.button[1];
 				horn_now = horn_now || pad.button[2];
 			}
 		}
 		let phase0 = racers[0].rules.phase;
-		// The horn (TOETER) while the key is held.
-		if horn_now && horn_voice == 0 && phase0 != RaceRules::COUNTDOWN {
-			horn_voice = sound.r#loop("TOETER");
+		// The horn (FUN_0046f050): again and again while the key is held, never cut off.
+		if horn_now && phase0 != RaceRules::COUNTDOWN {
+			sound.effect("HORN2");
 		}
-		if horn_voice != 0 {
-			sound.set(horn_voice, if horn_now { 1.0 } else { 0.0 });
-		}
-		if !horn_now && horn_voice != 0 {
-			sound.stop_voice(horn_voice);
-			horn_voice = 0;
+		// T: the player's car says something (FUN_0044ee00).
+		if keyispressed(b'T' as i32) && phase0 != RaceRules::COUNTDOWN {
+			sound.taunt();
 		}
 		// The turbo (FUN_0044e970): a tenth of a unit every 100 ms while burning, so a full
 		// tank lasts ten seconds; fast forward burns it for free.
@@ -2433,7 +2873,8 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		turbo_tick += frame_dt;
 		if !want_turbo {
 			turbo_on = false;
-			turbo_tick = 0.0;
+			// Counted from the last tick (0x44e9c2): a fresh press ticks at once.
+			turbo_tick = turbo_tick.min(0.1);
 		} else {
 			while turbo_tick >= 0.1 {
 				turbo_tick -= 0.1;
@@ -2447,56 +2888,136 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				}
 			}
 		}
-		if turbo_on && turbo_voice == 0 {
-			turbo_voice = sound.r#loop("TURBO");
-		} else if !want_turbo && turbo_voice != 0 {
-			sound.stop_voice(turbo_voice);
-			turbo_voice = 0;
+		// Heard once each time the key goes down, cut off as it is let go.
+		if !want_turbo && turbo_heard {
+			sound.stop_effect("TURBO");
+			turbo_heard = false;
+		} else if turbo_on && !turbo_heard {
+			sound.effect("TURBO");
+			turbo_heard = true;
 		}
 		player_in.turbo = turbo_on;
-		let mut obstacles_v = solid_obstacles.clone();
-		for l in &loose.list {
-			if l.mass >= 250.0
-				&& l.tilt < 60.0
-				&& let Some(m) = &l.mesh
-			{
-				obstacles_v.push(obstacle_of(m, &l.pos, track.objects[l.obj].rot[1] + l.yaw));
-			}
-		}
-		let obstacles = Rc::new(obstacles_v);
+		let limits = [4, 5, 6].map(|t| police_rules.zone_limit(t).unwrap_or(0.0));
 		while acc >= STEP {
-			lights_red = LIGHT_CYCLE[light_step].0 != 0;
+			// Refresh the keyboard input per step (not just per frame): at a low frame
+			// rate a frame's worth of steps would otherwise all drive on stale keys.
+			if !autopilot && opt.device == 0 {
+				player_in.steer = steer_ramp(&mut steer_keys, keyispressed(keys.left), keyispressed(keys.right), STEP);
+				player_in.throttle = if keyispressed(keys.up) { 1.0 } else { 0.0 };
+				player_in.brake = if keyispressed(keys.down) { 1.0 } else { 0.0 };
+				player_in.handbrake = keyispressed(keys.handbrake);
+			}
+			lights_red = LIGHT_CYCLE[light_step].0 == 2;
+			// Only a wheel's pedals are taken as they are.
+			let mut driver = player_in;
+			if opt.device != 3 {
+				[driver.throttle, driver.brake] =
+					pedal_ramp(&mut pedals, player_in.throttle > 0.0, player_in.brake > 0.0, STEP);
+			}
+			for rc in racers.iter_mut() {
+				if !rc.hidden {
+					rc.prev_pos = rc.car.pos;
+					rc.prev_yaw = rc.car.yaw;
+					rc.prev_steer = rc.car.steer;
+					rc.prev_wheel_spin = rc.car.wheel_spin;
+					rc.prev_suspension = rc.car.sprung();
+				}
+			}
+			// Every car's node of the drive map, for the drivers to see each other by.
+			for rc in racers.iter_mut() {
+				if !rc.hidden {
+					rc.ai.locate(&track, &rc.car);
+				}
+			}
+			let about: Rc<Vec<AiCar>> = Rc::new(
+				racers
+					.iter()
+					.map(|rc| AiCar {
+						node: if rc.hidden { -2 } else { rc.ai.node },
+						pos: rc.car.pos,
+						speed: rc.car.vel[0] * rc.car.yaw.sin() + rc.car.vel[2] * rc.car.yaw.cos(),
+						traffic: rc.traffic,
+						horn: rc.player && horn_now,
+						halting: rc.traffic && rc.ai.traffic.halting,
+					})
+					.collect(),
+			);
 			for ri in 0..racers.len() {
-				if racers[ri].hidden || racers[ri].on_path {
+				if racers[ri].hidden {
 					continue;
 				}
 				let phase0 = racers[0].rules.phase;
-				racers[ri].ai.obstacles = Some(obstacles.clone());
+				let wrecked = racers[0].damage >= 1100.0;
+				racers[ri].ai.others = Some(about.clone());
+				racers[ri].ai.me = ri;
+				racers[ri].ai.frame = frame_dt;
+				racers[ri].ai.steer_law = steer_law;
 				racers[ri].ai.red_light = if racers[ri].traffic { Some(lights_red) } else { None };
 				let mut ci = CarInput::default();
-				if racers[ri].police == Racer::WAITING {
+				if (racers[ri].police == Racer::WAITING && (!racers[ri].supercop || phase0 == RaceRules::COUNTDOWN))
+					|| racers[ri].police == Racer::PARKED
+				{
 					ci.hold = true;
-				} else if racers[ri].police == Racer::CHASING {
+				} else if racers[ri].police == Racer::ON_PATH {
+					let rc = &mut racers[ri];
+					let (i, end) = rc.ai.follow_path(&rc.car, STEP);
+					ci = i;
+					if end {
+						// FUN_00413520: gone, stopped, or on as one of the traffic.
+						match rc.path.map(|pi| paths[pi].r#type) {
+							Some(Path::PCOP_DEADEND | Path::GPCOP_DEADEND) => rc.hidden = true,
+							Some(Path::PCOP_WAYPOINT | Path::GPCOP_WAYPOINT) => rc.police = Racer::GAVE_UP,
+							_ => rc.police = Racer::PARKED,
+						}
+					}
+				} else if racers[ri].police == Racer::CHASING || racers[ri].police == Racer::WAITING {
 					let ti = racers[ri].target;
 					let (rc, t) = pair_mut(&mut racers, ri, ti);
-					let choice = police_rules.for_kind(&rc.car.spec.name);
-					let act = rc.plan.action(&police_rules, choice, STEP, &mut cop_rnd);
-					ci = rc.ai.chase(&track, &rc.car, &t.car, STEP, act, rc.plan.side);
-				} else if racers[ri].arrested {
-					ci.hold = true;
-				} else if racers[ri].revenge > 0.0 && racers[ri].racing() && !racers[ri].player {
-					let (rc, t) = pair_mut(&mut racers, ri, 0);
-					ci = rc.ai.chase(&track, &rc.car, &t.car, STEP, CopAction::INTO, 1);
+					if rc.supercop && wrecked {
+						// 0x421790, FUN_0041fb50: it stops once the player's car is a wreck.
+						ci = CarInput { handbrake: true, ..Default::default() };
+					} else if rc.supercop {
+						rc.ai.target_node = t.ai.node;
+						ci = rc.ai.supercop(&track, &rc.car, &t.car, STEP, &supercop_law);
+					} else {
+						let act = rc.plan.action(&police_rules);
+						let (i, doing) = rc.ai.cop(&track, &rc.car, &t.car, STEP, act);
+						ci = i;
+						rc.plan.advance(&police_rules, doing, STEP);
+					}
+				} else if racers[ri].police == Racer::GAVE_UP {
+					let rc = &mut racers[ri];
+					ci = rc.ai.act_like_traffic(&track, &rc.car, STEP);
+				} else if racers[ri].traffic {
+					let rc = &mut racers[ri];
+					rc.ai.drive_traffic(&track, &rc.car);
+					let (sin, cos) = rc.car.yaw.sin_cos();
+					let forward = rc.car.vel[0] * sin + rc.car.vel[2] * cos;
+					let mut want = forward;
+					if rc.ai.traffic.halting {
+						// FUN_00414c00
+						want -= 3.0 * STEP * forward;
+						rc.car.yaw_rate -= 3.0 * STEP * rc.car.yaw_rate;
+					} else if rc.ai.traffic.leaving {
+						// FUN_004150e0
+						want = if forward >= limits[0] { limits[0] } else { forward + 5.0 * STEP };
+						want = want.max(5.0);
+					}
+					rc.car.vel[0] += sin * (want - forward);
+					rc.car.vel[2] += cos * (want - forward);
+					let [drive, side] = rc.ai.traffic.push;
+					rc.car.slide(drive, side, rc.ai.traffic.steered, STEP);
+					ci = CarInput::default();
 				} else {
 					let rc = &mut racers[ri];
-					ci = if rc.player && !autopilot { player_in } else { rc.ai.drive(&track, &rc.car, STEP) };
+					ci = if rc.player && !autopilot { driver } else { rc.ai.drive(&track, &rc.car, STEP) };
 				}
 				let rc = &mut racers[ri];
 				if rc.player && autopilot {
 					ci.turbo = player_in.turbo;
 				}
 				// STATE_TOTAL_LOSS: a wrecked computer car lets go of everything.
-				if !rc.player && rc.damage >= 1100.0 {
+				if !rc.player && rc.damage >= 1099.0 {
 					ci.throttle = 0.0;
 					ci.brake = 0.0;
 					ci.steer = 0.0;
@@ -2513,7 +3034,9 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				// No driving before the start; after the finish the car rolls out.
 				if rc.rules.phase != RaceRules::RACING || (rc.police != Racer::NONE && phase0 == RaceRules::COUNTDOWN) {
 					ci.throttle = 0.0;
-					ci.brake = 0.3;
+					// The brake also reverses: only while it rolls on.
+					let rolling = rc.car.vel[0] * rc.car.yaw.sin() + rc.car.vel[2] * rc.car.yaw.cos() > 0.5;
+					ci.brake = if rolling { 0.3 } else { 0.0 };
 					ci.hold = rc.rules.phase == RaceRules::COUNTDOWN;
 					if ci.hold {
 						ci.steer = 0.0;
@@ -2525,20 +3048,21 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				if rc.car.wall_hit > 0.0 && !rc.traffic {
 					// Against the world: speed (game units/s) x half its mass x how upright
 					// the face is (the port's walls all are).
-					let imp = rc.car.wall_hit * 10.0 * rc.car.spec.mass / 2.0;
+					let imp = rc.car.wall_hit * 10.0 * rc.car.spec.knock_mass / 2.0;
 					let since = clock - rc.last_hit;
 					let invulnerable = rc.player && (invulnerable_left > 0.0 || phase0 != RaceRules::RACING);
 					let hurt = rc.hit(&damage_table, imp, clock, invulnerable);
 					let at = [rc.car.pos[0], rc.car.pos[1] + 5.0, rc.car.pos[2]];
 					knock_fx(&mut fx, rc, &at, imp, hurt);
-					if rc.player && (hurt || imp > rc.damage_model.min_player / 3.0 || since < 0.3) {
-						knock_sound(&mut sound, player_min_imp, player_max_imp, imp, true, since);
-					}
+					knock_sound(&mut sound, rc, imp, true, since);
 				}
 				if rc.racing() {
 					let chunk = rc.car.chunk;
 					rc.rules.update(STEP, chunk);
 				}
+			}
+			if !racers[0].rules.clock_on && racers[0].rules.past_start() {
+				racers.iter_mut().for_each(|rc| rc.rules.clock_on = true);
 			}
 			for i in 0..racers.len() {
 				for j in i + 1..racers.len() {
@@ -2547,7 +3071,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					}
 					let v = {
 						let (a, b) = pair_mut(&mut racers, i, j);
-						collide(&mut a.car, &mut b.car)
+						collide(&mut a.car, &mut b.car, [a.traffic, b.traffic])
 					};
 					if v <= 0.0 {
 						continue;
@@ -2558,9 +3082,8 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 						if racers[mi].traffic {
 							continue;
 						}
-						let o_mass = racers[oi].car.spec.mass;
+						let o_mass = racers[oi].car.spec.knock_mass;
 						let o_traffic = racers[oi].traffic;
-						let o_irritating = racers[oi].irritating;
 						let o_police = racers[oi].police;
 						let o_entry = racers[oi].entry;
 						let phase0 = racers[0].rules.phase;
@@ -2576,29 +3099,21 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 								(racers[i].car.pos[a] + racers[j].car.pos[a]) / 2.0 + if a == 1 { 5.0 } else { 0.0 };
 						}
 						knock_fx(&mut fx, &racers[mi], &at, imp, hurt);
-						if me_player {
-							knock_sound(&mut sound, player_min_imp, player_max_imp, imp, false, since);
-						}
-						if me_player && !o_traffic && v > 2.0 {
-							sound.effect("RACER_COLLISION", 0.6);
-						}
-						if me_player && o_irritating && v > 3.0 {
-							racers[oi].irritation += 30.0;
-						}
+						knock_sound(&mut sound, &racers[mi], imp, false, since);
 						// ai_racer.cpp: a racer bumped by the player has its say.
-						if me_player && !o_traffic && o_police == Racer::NONE && o_entry < 5 && v > 2.0 {
+						if me_player && !o_traffic && o_police == Racer::NONE && o_entry < 5 {
 							comm.post(&format!("~racer{}collision", o_entry), o_entry, clock);
 						}
 					}
 				}
 			}
 			// Knocking the loose objects about: a heavy one hurts like a car of its
-			// mass; mailboxes, bins and paper burst once each time they are set going.
+			// mass. Whoever knocks it, one at rest sounds, and mailboxes, bins and paper burst.
 			for ri in 0..racers.len() {
 				if racers[ri].hidden {
 					continue;
 				}
-				let (v, hit_obj) = loose.hit(&mut racers[ri].car);
+				let (v, hit_obj) = loose.hit(&mut racers[ri].car, &track);
 				let Some(hi) = hit_obj else { continue };
 				if v < 0.5 {
 					continue;
@@ -2606,11 +3121,11 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				let phase0 = racers[0].rules.phase;
 				let rc = &mut racers[ri];
 				let l = &mut loose.list[hi];
-				if rc.player {
+				if !l.burst {
 					if let Some(s) = l.sound {
-						sound.effect(s, 1.0);
-					} else if !l.sound3d.is_empty() && !l.sound3d_loops && v > 2.0 {
-						sound.effect(&l.sound3d, 1.0);
+						sound.effect_at(s, &l.pos, &l.vel);
+					} else if !l.sound3d.is_empty() && !l.sound3d_loops {
+						sound.effect_at(&l.sound3d, &l.pos, &l.vel);
 					}
 					let kind = match track.objects[l.obj].r#type {
 						19 => Effects::TRASH,
@@ -2618,11 +3133,11 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 						22 => Effects::PAPER,
 						_ => Effects::SCENERY_KINDS,
 					};
-					if kind != Effects::SCENERY_KINDS && !l.burst {
+					if kind != Effects::SCENERY_KINDS {
 						let dir = [rc.car.yaw.sin(), 0.0, rc.car.yaw.cos()];
 						fx.scenery(kind, &l.pos, &dir, v, frame_dt);
-						l.burst = true;
 					}
+					l.burst = l.moving;
 				}
 				if rc.traffic || l.mass < 100.0 {
 					continue;
@@ -2633,153 +3148,108 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				let hurt = rc.hit(&damage_table, imp, clock, invulnerable);
 				let at = [l.pos[0], rc.car.pos[1] + 5.0, l.pos[2]];
 				knock_fx(&mut fx, rc, &at, imp, hurt);
-				if rc.player {
-					knock_sound(&mut sound, player_min_imp, player_max_imp, imp, false, since);
-				}
+				knock_sound(&mut sound, rc, imp, false, since);
 			}
 			loose.update(STEP, &world, &track);
-			loose.revive(racers[0].car.chunk, n, 30, &track);
-			let car = &racers[0].car;
-			for l in loose.list.iter_mut() {
-				if l.fell {
-					l.fell = false;
-					let dx = l.pos[0] - car.pos[0];
-					let dz = l.pos[2] - car.pos[2];
-					let d = (dx * dx + dz * dz).sqrt();
-					if track.objects[l.obj].r#type == 3 && d < 500.0 {
-						sound.effect("PAAL_HIT_GROUND", 1.0 - d / 500.0);
-					}
-				}
+			if loose.down() != world.poles.len() {
+				world.poles = loose.poles();
 			}
 			acc -= STEP;
 			clock += STEP;
 		}
-		sound.engine(&racers[0].car, if autopilot { 1.0 } else { player_in.throttle });
-		// The other cars' engines (snd_main.cpp's sound sources; CAR_CFG.INI's engine
-		// sample, e.g. HOOG4): the four nearest within 600, pitched by their speed.
-		{
-			let car_pos = racers[0].car.pos;
-			let mut nearest: Vec<(f32, usize)> = Vec::new();
-			for (ri, rc) in racers.iter().enumerate() {
-				if rc.player || rc.hidden || rc.car.spec.sound.is_empty() {
-					continue;
-				}
-				let dx = rc.car.pos[0] - car_pos[0];
-				let dz = rc.car.pos[2] - car_pos[2];
-				let d = dx * dx + dz * dz;
-				if d < 600.0 * 600.0 {
-					nearest.push((d, ri));
+		let alpha = (acc / STEP).clamp(0.0, 1.0);
+		sound.engine(&racers[0].car, clock);
+		// The other cars' engines, as recorded (FUN_0040d490); a police car's source is its
+		// siren.
+		let player = (racers[0].car.pos, racers[0].car.yaw, racers[0].ai.node);
+		let mut honking = racers.iter().any(|rc| rc.horn.is_some());
+		for rc in racers.iter_mut() {
+			if rc.player || rc.car.spec.sound.is_empty() {
+				continue;
+			}
+			// FUN_00414950: while it honks, TOETER is where its engine was, and the engine
+			// goes on as it last was.
+			if rc.traffic {
+				let honks = honks_at(&track.drive, rc.ai.node, &rc.car, player);
+				if honks && !honking {
+					rc.horn = Some(0);
+					honking = true;
+				} else if !honks && let Some(v) = rc.horn.take() {
+					sound.stop_voice(v);
+					honking = false;
 				}
 			}
-			nearest.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-			let heard: Vec<usize> = nearest.iter().take(4).map(|x| x.1).collect();
-			for (ri, rc) in racers.iter_mut().enumerate() {
-				let on = heard.contains(&ri);
-				if on {
-					if rc.engine_voice == 0 {
-						rc.engine_voice = sound.r#loop(&rc.car.spec.sound);
-					}
-					let d = ((rc.car.pos[0] - car_pos[0]) * (rc.car.pos[0] - car_pos[0])
-						+ (rc.car.pos[2] - car_pos[2]) * (rc.car.pos[2] - car_pos[2]))
-						.sqrt();
-					let pitch = 0.6 + rc.car.speed_kmh().min(200.0) / 200.0 * 0.9;
-					sound.set_pitch(rc.engine_voice, (1.0 - d / 600.0) * 0.5, pitch);
-				} else if rc.engine_voice != 0 {
-					sound.stop_voice(rc.engine_voice);
-					rc.engine_voice = 0;
-				}
+			if let Some(v) = &mut rc.horn {
+				sound.positioned(v, "TOETER", &rc.car.pos, &rc.car.vel);
+				continue;
+			}
+			if !rc.hidden && rc.police == Racer::NONE {
+				sound.positioned(&mut rc.engine_voice, &rc.car.spec.sound, &rc.car.pos, &rc.car.vel);
+			} else if rc.engine_voice != 0 {
+				sound.stop_voice(rc.engine_voice);
+				rc.engine_voice = 0;
 			}
 		}
-		if racers[0].car.gear != last_gear {
-			if racers[0].car.gear > 0 && last_gear > 0 {
-				let g = sound.gear_name.clone();
-				sound.effect(&g, 0.8);
-			}
-			last_gear = racers[0].car.gear;
-		}
-		// The police: a waiting car sets off when the player passes close by fast, or when
-		// a radar trap flashes nearby (Flitspaal, TrackObject type 7, over 80 km/h).
+		// The radar (Flitspaal, TrackObject type 7). 0x4a70a0: the triggers of the chunk the
+		// player enters (of the one left, going back).
 		if racers[0].rules.phase == RaceRules::RACING {
-			let car_pos = racers[0].car.pos;
-			let car_speed = racers[0].car.speed_kmh();
-			for t in 0..radar_traps.len() {
-				let o = &track.objects[radar_traps[t]];
-				// Knocked down, it flashes no more; the player's doing earns the radar
-				// bonus (language.ini 51, game.ini radarbonus).
-				if let Some(lo) = loose.find(radar_traps[t])
-					&& lo.tilt > 45.0
-				{
-					if !trap_down[t] {
-						trap_down[t] = true;
-						let ex = lo.pos[0] - car_pos[0];
-						let ez = lo.pos[2] - car_pos[2];
-						if ex * ex + ez * ez < 150.0 * 150.0 {
-							money = (money + 100).min(999999);
-							message = hud.lang.get(TXT_RADAR_BONUS, "FLITS BONUS  +100 EURO");
-							message_time = 3.0;
+			let chunk = racers[0].car.chunk;
+			if chunk != flits_chunk && chunk >= 0 && flits_chunk >= 0 {
+				// Round the end of the road: the first chunk after the last is forwards.
+				let forward = (chunk > flits_chunk && !(flits_chunk == 0 && chunk == n - 1))
+					|| (chunk == 0 && flits_chunk == n - 1);
+				for t in flits_triggers[if forward { chunk } else { flits_chunk } as usize] {
+					match t {
+						1 if chunk > flits_chunk && racers[0].car.speed_kmh() as i32 > flits_limit => {
+							money = (money - 50).max(0);
+							hud.say(TXT_FLASH_FINE, "FLITS BOETE  -50 EURO");
+							sound.effect("FLITS");
+							hud.white = 2;
 						}
+						4 => flits_limit = 50,
+						5 => flits_limit = 70,
+						6 => flits_limit = 100,
+						8 => flits_limit = 120,
+						_ => {}
 					}
+				}
+			}
+			flits_chunk = chunk;
+			for t in 0..radar_traps.len() {
+				let Some(lo) = loose.find(radar_traps[t]) else { continue };
+				// Once a race: nothing stands it up again.
+				if trap_down[t] || !(lo.moving || lo.tilt > 0.0) {
 					continue;
 				}
-				if let Some(lo) = loose.find(radar_traps[t])
-					&& lo.tilt == 0.0
-				{
-					trap_down[t] = false; // stood up again (OnRevive)
-				}
-				let dx = o.pos[0] - car_pos[0];
-				let dz = o.pos[2] - car_pos[2];
-				let in_range = dx * dx + dz * dz < 120.0 * 120.0;
-				if in_range && !flashed[t] && car_speed > 80.0 {
-					flashed[t] = true;
-					flashes += 1;
-					flash_message = 3.0;
-					sound.effect("PHOTO", 1.0);
-					hud.white = 2;
-					money = (money - 50).max(0); // Flitspaal: FLITS BOETE -50
-					// The nearest waiting police car comes after the player.
-					let mut best: Option<usize> = None;
-					let mut bd = 1e30f32;
-					for (ri, rc) in racers.iter().enumerate() {
-						if rc.police != Racer::WAITING {
-							continue;
-						}
-						let ex = rc.car.pos[0] - car_pos[0];
-						let ez = rc.car.pos[2] - car_pos[2];
-						let e = ex * ex + ez * ez;
-						if e < bd {
-							bd = e;
-							best = Some(ri);
+				// 0x4544c0, 0x451f90: any knock, whoever gave it and wherever, earns the
+				// player the radar bonus (language.ini 51, game.ini radarbonus).
+				trap_down[t] = true;
+				money = (money + 100).min(999999);
+				hud.say(TXT_RADAR_BONUS, "FLITS BONUS  +100 EURO");
+				// 0x452020: its trigger is gone from the next 20 chunks.
+				let from = track.objects[radar_traps[t]].chunk;
+				for i in 0..20 {
+					for trigger in &mut flits_triggers[(from + i).rem_euclid(n) as usize] {
+						if *trigger == 1 {
+							*trigger = 0;
 						}
 					}
-					if let Some(bi) = best
-						&& bd < 3000.0 * 3000.0
-					{
-						let best = &mut racers[bi];
-						best.police = Racer::CHASING;
-						best.target = 0;
-						best.chase_time = 0.0;
-						best.plan.begin(&police_rules, police_rules.for_kind(&best.car.spec.name), &mut cop_rnd);
-					}
-				}
-				if !in_range {
-					flashed[t] = flashed[t] && dx * dx + dz * dz < 400.0 * 400.0;
 				}
 			}
 		}
-		flash_message = 0.0f32.max(flash_message - frame_dt);
-		message_time = 0.0f32.max(message_time - frame_dt);
-		// A wreck smokes (damage over 900, a puff each 200 ms, front or back).
-		smoke_clock += frame_dt;
-		if smoke_clock >= 0.2 && frame_dt < 1.0 / 12.0 {
-			smoke_clock = 0.0;
-			for rc in &racers {
-				if rc.damage <= 900.0 {
+		// A wreck smokes (damage over 900, front or back): FUN_00426530, a puff each 200 ms.
+		if frame_dt < 1.0 / 12.0 {
+			for rc in &mut racers {
+				if rc.damage <= 900.0 || clock - rc.last_smoke <= 0.2 {
 					continue;
 				}
+				rc.last_smoke = clock;
 				let (right, up, fwd) = rc.car.axes();
 				let lx = (random(&mut rnd) % 10) as f32 - 5.0;
-				let lz =
-					if rc.damage_model.smoke_front { rc.car.spec.wheel_front[2] } else { rc.car.spec.wheel_rear[2] };
+				// At the body's front or back end (half its mesh length).
+				let half_len =
+					rc.model.body.as_ref().map_or(rc.car.spec.wheel_front[2].abs(), |b| (b.max[2] - b.min[2]) / 2.0);
+				let lz = if rc.damage_model.smoke_front { half_len } else { -half_len };
 				let mut p = [0.0f32; 3];
 				let v = [rc.car.vel[0], 0.0, rc.car.vel[2]];
 				for a in 0..3 {
@@ -2788,39 +3258,35 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				fx.smoke(&p, &v, true);
 			}
 		}
-		// The player's tyres: smoke and marks when they slide (gfx_wolk, gfx_skid). The
-		// slide: sideways speed, and the speed with the wheels locked by the brake.
+		// The player's tyres: smoke and marks when they slide (gfx_wolk, gfx_skid).
 		{
 			let car = &racers[0].car;
 			let (right, _up, fwd) = car.axes();
-			let vl = car.vel[0] * right[0] + car.vel[2] * right[2];
-			let vf = car.vel[0] * fwd[0] + car.vel[2] * fwd[2];
-			let locked = if player_in.brake > 0.5 && vf > 3.0 { vf * 0.5 } else { 0.0 };
-			let level = if car.airborne { 0 } else { ((0.25 * vl * vl + locked * locked).sqrt() as i32).clamp(0, 10) };
+			let level = slip_level(car);
 			tyre_clock += frame_dt;
-			for side in 0..2 {
+			let mut wheels = [[0.0f32; 3]; 2];
+			for (side, p) in wheels.iter_mut().enumerate() {
 				let wx = (if side != 0 { 1.0 } else { -1.0 }) * car.spec.wheel_rear[0];
-				let mut p = [0.0f32; 3];
 				for a in 0..3 {
 					p[a] = car.pos[a] + right[a] * wx + fwd[a] * car.spec.wheel_rear[2];
 				}
-				fx.skid(side, &p, &right, level, clock);
-				if level > 0 && tyre_clock >= 0.1 && frame_dt < 1.0 / 12.0 {
+				if level > 0 && tyre_clock >= 0.2 && frame_dt < 1.0 / 12.0 {
 					let v = [car.vel[0], 0.0, car.vel[2]];
-					fx.smoke(&p, &v, false);
+					fx.smoke(p, &v, false);
 				}
 			}
-			if tyre_clock >= 0.1 {
+			fx.skid(&wheels, &car.vel, level, clock);
+			if tyre_clock >= 0.2 {
 				tyre_clock = 0.0;
 			}
-			// plr_car.cpp SLIP: the tyres squealing, louder the harder they slide (on the
-			// road, not the grass).
-			let slip = level > 3 && !car.on_grass && racers[0].rules.phase == RaceRules::RACING;
+			// plr_car.cpp SLIP: the tyres squealing from level 1, volume
+			// min(level*5+60, 100)%, pitch rising with the level.
+			let slip = level >= 1 && racers[0].rules.phase == RaceRules::RACING && sound.has_effects();
 			if slip && slip_voice == 0 {
 				slip_voice = sound.r#loop("SLIP");
 			}
 			if slip_voice != 0 {
-				sound.set(slip_voice, if slip { 1.0f32.min((level - 3) as f32 / 5.0) } else { 0.0 });
+				sound.set(slip_voice, (level * 5 + 60).min(100), level * 4 - 4);
 			}
 			if !slip && slip_voice != 0 {
 				sound.stop_voice(slip_voice);
@@ -2871,99 +3337,75 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				}
 			}
 		}
+		{
+			let (_right, _up, fwd) = racers[0].car.axes();
+			let v = &racers[0].car.vel;
+			fx.player_speed = (v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2]).abs();
+		}
 		fx.update(frame_dt, clock);
 		for rc in racers.iter_mut() {
 			if rc.hidden {
 				continue;
 			}
 			if let Some(g) = world.ground(rc.car.pos[0], rc.car.pos[2], rc.car.pos[1] + 10.0, rc.car.chunk) {
-				let want = ((g.colour >> 16) & 0xff) as f32;
-				let speed = (rc.car.vel[0] * rc.car.vel[0] + rc.car.vel[2] * rc.car.vel[2]).sqrt() * 10.0;
-				rc.light += (want - rc.light) * 1.0f32.min((speed * 0.1 + 1.0) * frame_dt);
+				let (_right, _up, fwd) = rc.car.axes();
+				let v = &rc.car.vel;
+				let along = (v[0] * fwd[0] + v[1] * fwd[1] + v[2] * fwd[2]).abs();
+				let part = 1.0f32.min((along * 0.1 + 1.0) * frame_dt);
+				for (light, want) in rc.light.iter_mut().zip(g.colour.to_ne_bytes()) {
+					*light += (want as f32 - *light) * part;
+				}
 			}
 		}
-		// The paths come into play as the player reaches their first chunk (pth_main.cpp),
-		// once each time it passes.
+		// The paths come into play as the player comes into their first chunk, once a lap
+		// (FUN_00464cf0).
 		let car_chunk = racers[0].car.chunk;
-		let in_window = |pa: &Path| {
-			let span = ((pa.end - pa.start) % n + n) % n;
-			let at = ((car_chunk - pa.start) % n + n) % n;
-			car_chunk >= 0 && at <= span.max(1)
-		};
 		let phase0 = racers[0].rules.phase;
-		for rc in racers.iter_mut() {
-			let Some(pi) = rc.path else { continue };
-			if phase0 != RaceRules::RACING {
-				continue;
-			}
-			let path = &paths[pi];
-			if rc.hidden && !rc.on_path && rc.path_f == 0.0 && in_window(path) {
-				rc.hidden = false;
-				rc.on_path = true;
-			}
-			if !rc.on_path {
-				continue;
-			}
-			let before = rc.car.pos;
-			rc.path_f = 1.0f32.min(rc.path_f + frame_dt / path.time);
-			let (mut p, yaw) = path.at(rc.path_f);
-			rc.car.chunk = world.nearest_chunk(p[0], p[2], rc.car.chunk);
-			if let Some(g) = world.ground(p[0], p[2], p[1] + 30.0, rc.car.chunk) {
-				p[1] = g.y;
-			}
-			rc.car.pos = p;
-			rc.car.yaw = yaw;
-			let mut a = 0;
-			while a < 3 {
-				rc.car.vel[a] = if frame_dt > 0.0 { (p[a] - before[a]) / frame_dt / 10.0 } else { 0.0 };
-				a += 2;
-			}
-			if rc.path_f >= 1.0 {
-				rc.on_path = false;
-				rc.car.vel[0] = 0.0;
-				rc.car.vel[2] = 0.0;
-				let t = path.r#type;
-				if t == Path::PCOP_DEADEND || t == Path::GPCOP_DEADEND {
-					rc.hidden = true;
-				} else if t == Path::PCOP_WAYPOINT || t == Path::GPCOP_WAYPOINT {
-					rc.police = Racer::CHASING;
-					rc.target = 0;
-					rc.plan.begin(&police_rules, police_rules.for_kind(&rc.car.spec.name), &mut cop_rnd);
+		let mut started = vec![false; paths.len()];
+		if car_chunk != path_chunk && phase0 == RaceRules::RACING {
+			path_chunk = car_chunk;
+			let lap = racers[0].rules.lap;
+			for (pi, pa) in paths.iter().enumerate() {
+				if pa.starts(car_chunk, lap, path_ran[pi]) {
+					path_ran[pi] = lap;
+					started[pi] = true;
 				}
+			}
+		}
+		for rc in racers.iter_mut() {
+			if rc.path.is_some_and(|pi| started[pi]) && rc.hidden && rc.police == Racer::WAITING {
+				rc.hidden = false;
+				rc.police = Racer::ON_PATH;
 			}
 		}
 		{
-			let car_pos = racers[0].car.pos;
 			for v in vehicles.iter_mut() {
 				let path = &paths[v.path];
-				let inside = in_window(path);
-				if inside && v.armed && !v.active && phase0 == RaceRules::RACING {
+				// One car after another (0x466a74), each taking 5 to 9 s after the first.
+				let next = v.active && v.f >= 1.0 && path.r#type == Path::RANDOM_TRAFFIC;
+				if started[v.path] || next {
 					v.active = true;
-					v.armed = false;
 					v.f = 0.0;
+					v.time = if next { (random(&mut rnd) % 5) as f32 + 5.0 } else { path.time };
 					if path.r#type == Path::RANDOM_TRAFFIC && !traffic.kinds.is_empty() {
-						let spec = traffic.pick(random(&mut rnd)).unwrap();
+						let i = random(&mut rnd) as usize % traffic.kinds.len();
+						let spec = &traffic.kinds[i].spec;
 						v.model = models.entry(spec.animation.clone()).or_default().clone();
 					}
-				}
-				if !inside {
-					v.armed = true;
 				}
 				if !v.active {
 					continue;
 				}
-				v.f += frame_dt / path.time;
-				let (p, _yaw) = path.at(v.f.min(1.0));
-				let dx = p[0] - car_pos[0];
-				let dz = p[2] - car_pos[2];
-				let d = (dx * dx + dz * dz).sqrt();
+				let was = path.at(v.f).0;
+				v.f = (v.f + frame_dt / v.time).min(1.0);
+				let (p, _yaw) = path.at(v.f);
 				if let Some(s) = v.sound {
-					if v.voice == 0 {
-						v.voice = sound.r#loop(s);
-					}
-					sound.set(v.voice, (1.0 - d / 2000.0).clamp(0.0, 1.0));
+					// m/s; positions are decimetres.
+					let vel = [0, 1, 2].map(|i| if frame_dt > 0.0 { (p[i] - was[i]) / frame_dt / 10.0 } else { 0.0 });
+					sound.positioned(&mut v.voice, s, &p, &vel);
 				}
-				if v.f >= 1.0 {
+				// At its end it stays, till the player comes into the chunk for that (0x4665d5).
+				if path.end != 0 && path.end == car_chunk {
 					v.active = false;
 					if v.voice != 0 {
 						sound.stop_voice(v.voice);
@@ -2972,163 +3414,164 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				}
 			}
 		}
-		// What the communicator hears about: the road's triggers as the player reaches them
-		// (58-61 the direction arrows, 62-68 FUN_00456050.. by the table at 0x5a3bb0), the
-		// police setting off and giving up, rivals overtaking, heavy damage.
+		// What the communicator hears about: the road's triggers as the player reaches them,
+		// the police setting off, rivals overtaking.
 		if car_chunk >= 0 && car_chunk != comm_chunk && phase0 == RaceRules::RACING {
 			comm_chunk = car_chunk;
 			let rch = &track.road.chunks[car_chunk as usize];
 			for t in [rch.a, rch.b] {
-				match t {
-					58 => comm.post("SYSTEM_goleft", -1, clock),
-					59 => comm.post("SYSTEM_goright", -1, clock),
-					60 => comm.post("SYSTEM_gofork", -1, clock),
-					61 => comm.post("SYSTEM_gozigzag", -1, clock),
-					45 => {
-						if checkpoint_time > 0.0 {
-							time_limit += checkpoint_time;
-							ticked = -1;
-							sound.effect("CHECKPOINT", 1.0);
-						}
-					}
-					62 => {
-						let cat = format!("~game_position_{:02}", position_of(&racers, 0).clamp(1, 5));
-						comm.post(&cat, -1, clock);
-					}
-					63 => comm.post("~call_for_backup", -1, clock),
-					64 => comm.post("~go_for_it", -1, clock),
-					65 => comm.post("~junction_ahead_left", -1, clock),
-					66 => comm.post("~junction_ahead_right", -1, clock),
-					67 => {
-						if !comm_start_said {
-							comm.post("~challenge_at_start", -1, clock);
-							comm_start_said = true;
-						}
-					}
-					68 => {
-						if !comm_finish_said {
-							comm.post("~challenge_at_finish", -1, clock);
-							comm_finish_said = true;
-						}
-					}
-					_ => {}
+				sound.passed(t);
+				if t == 45 && checkpoint_time > 0.0 {
+					time_limit += checkpoint_time;
+					ticked = -1;
+					sound.effect("CHECKPOINT");
 				}
+				comm.passed(t, position_of(&racers, 0, &track), clock);
 			}
 		}
 		{
-			let me_score = racers[0].score();
-			let car_pos = racers[0].car.pos;
 			for rc in racers.iter_mut() {
 				if rc.police == Racer::CHASING && rc.was_police != Racer::CHASING {
-					comm.post("SYSTEM_copalert", -1, clock);
-					comm.post("~warning_from_harry", -1, clock);
-					comm.post("~warning_about_harry", -1, clock);
-				}
-				if rc.police == Racer::GAVE_UP && rc.was_police == Racer::CHASING {
-					comm.post("~police_outsmarted", -1, clock);
+					// FUN_0040d6f0; the Supercop has no such call.
+					if rc.target == 0 && !rc.supercop {
+						sound.pursuit();
+					}
 				}
 				rc.was_police = rc.police;
-				// ai_new.cpp: "~racer%dpassing" as a racer overtakes the player, "passed" as the
-				// player overtakes it.
-				if !rc.player && !rc.traffic && rc.police == Racer::NONE && rc.entry < 5 && phase0 == RaceRules::RACING
-				{
-					let ahead = if rc.score() > me_score { 1 } else { 0 };
-					let dx = rc.car.pos[0] - car_pos[0];
-					let dz = rc.car.pos[2] - car_pos[2];
-					if rc.was_ahead >= 0 && ahead != rc.was_ahead && dx * dx + dz * dz < 300.0 * 300.0 {
-						comm.post(
-							&format!("~racer{}{}", rc.entry, if ahead != 0 { "passing" } else { "passed" }),
-							rc.entry,
-							clock,
-						);
-					}
-					rc.was_ahead = ahead;
-				}
 			}
-		}
-		if racers[0].damage >= 0.8 * 1100.0 && !comm_damage_said {
-			comm.post("~a_lotta_damage", -1, clock);
-			comm_damage_said = true;
+			// ai_new.cpp: "~racer%dpassing" as the player loses a place, about the racer now
+			// just ahead; "passed" as it wins one, about the one now just behind.
+			let now_place = position_of(&racers, 0, &track);
+			if phase0 == RaceRules::RACING
+				&& place > 0 && let Some((at, how)) = passing(place, now_place)
+				&& let Some(ri) =
+					(1..racers.len()).find(|&i| racers[i].racing() && position_of(&racers, i, &track) == at)
+			{
+				let entry = racers[ri].entry;
+				comm.post(&format!("~racer{entry}{how}"), entry, clock);
+			}
+			place = now_place;
 		}
 		comm.update(clock, frame_dt, &mut sound);
-		// The rivals: irritation falling off, revenge once past it; intel.ini's catch-up
-		// (not on hard): with the player over CatchUpSpeed, a rival more than
-		// CatchUpClose / CatchUpFar chunks ahead of it loses that much of its speed.
+		sound.update();
+		// The rivals: their place in the race (FUN_0041a300), catch-up (FUN_00403490) and
+		// what they do to the player (FUN_00404f30, FUN_00405190).
 		{
-			let car_speed = racers[0].car.speed_kmh();
-			let progress = racers[0].rules.progress;
-			for rc in racers.iter_mut() {
-				if rc.player || !rc.racing() {
+			struct Rival {
+				place: i32,
+				chunk: i32,
+				speed: f32,
+				racer: bool,
+			}
+			let field: Vec<Rival> = (0..racers.len())
+				.map(|i| {
+					let r = &racers[i];
+					let speed = r.car.vel[0] * r.car.yaw.sin() + r.car.vel[2] * r.car.yaw.cos();
+					Rival { place: position_of(&racers, i, &track) - 1, chunk: r.car.chunk, speed, racer: r.racing() }
+				})
+				.collect();
+			let total = n * racers[0].rules.laps.max(1);
+			let last = field.iter().filter(|r| r.racer).count() as i32 - 1;
+			let (me, rest) = racers.split_at_mut(1);
+			let me = &me[0];
+			for (k, rc) in rest.iter_mut().enumerate() {
+				if !rc.racing() {
 					continue;
 				}
-				rc.irritation = 0.0f32.max(rc.irritation - 10.0 * frame_dt);
-				if rc.irritation > 50.0 && rc.revenge <= 0.0 {
-					rc.revenge = 4.0;
-					rc.irritation = 0.0;
+				let mine = &field[k + 1];
+				let d = chunk_diff(mine.chunk, field[0].chunk, n);
+				let before = mine.place < field[0].place;
+				let behind = field.iter().enumerate().find(|(_, r)| r.racer && r.place == mine.place + 1);
+				let gap = behind.map_or(0, |(_, r)| chunk_diff(mine.chunk, r.chunk, n));
+				let tenth = ((rc.rules.progress as i32).max(0) * 100 / total) as f32 * 0.1;
+				let want = rc.manners.target_pos[tenth.min(9.5) as usize];
+				rc.ai.mode = place_mode(rc.ai.mode, want, mine.place, mine.place == last, gap);
+				let follower = behind
+					.filter(|(i, _)| before && *i != 0)
+					.and_then(|(_, r)| distances.get(r.place as usize).map(|&most| (r.speed, gap.abs(), most)));
+				let mut cap = catch_up.cap(opt.league, field[0].speed, d, follower);
+				if rc.ai.mode == 2
+					&& let Some((_, r)) = behind
+				{
+					cap = cap.min(r.speed);
 				}
-				rc.revenge = 0.0f32.max(rc.revenge - frame_dt);
-				let mut penalty = 0.0f32;
-				if difficulty < 2 && car_speed > catch_up_speed {
-					let ahead = (rc.rules.progress - progress) as i32;
-					if ahead > catch_up_far_chunks {
-						penalty = catch_up_far[difficulty as usize];
-					} else if ahead > catch_up_close_chunks[difficulty as usize] {
-						penalty = catch_up_close[difficulty as usize];
+				rc.ai.cap = cap;
+
+				let a = angle_to(&rc.car, me.car.pos[0], me.car.pos[2]);
+				let level = a.abs() > 512.0 && a.abs() < 1536.0;
+				let was = rc.provoked;
+				let m = &rc.manners;
+				rc.provoked = if m.irritating {
+					before && if was { d != 0 && d.abs() < 6 } else { d > -2 && d < 8 }
+				} else if m.aggressive {
+					if was { rc.ai.beside(&track, me.ai.node) } else { d == 0 && a.abs() < 1324.0 }
+				} else if m.pushing {
+					if was {
+						field[0].speed >= 30.0 && d.abs() < 2 && level
+					} else {
+						field[0].speed > 35.0 && d == 0 && level
 					}
+				} else {
+					false
+				};
+				let pushing = rc.provoked && !m.irritating && !m.aggressive;
+				rc.ai.lane = if rc.provoked && !pushing {
+					rc.ai.lane_towards(&track, &rc.car, &me.car)
+				} else {
+					LaneDir::Straight
+				};
+				if !pushing {
+					rc.ai.push = None;
+				} else if rc.ai.push.is_none() {
+					rc.ai.push = Some((if a > 0.0 { LaneDir::Right } else { LaneDir::Left }, 0.0));
 				}
-				rc.ai.skill = rc.base_skill * (1.0 - penalty / 100.0);
 			}
 		}
 		if phase0 == RaceRules::RACING {
 			let car = &racers[0].car;
-			stuck_time = if car.speed_kmh() < 5.0 { stuck_time + frame_dt } else { 0.0 };
-			// Against the road's way: the next chunk behind the car.
+			// Against the road's way (Car_main.cpp FUN_00429360): an instantaneous
+			// heading check against the way's direction, no timer or speed test;
+			// the sign blinks with the clock's fractional part past 0.4.
 			let nc = (car.chunk + 1) % track.road.chunks.len() as i32;
 			let a = &track.road.chunks[car.chunk.max(0) as usize].pos;
 			let b = &track.road.chunks[nc as usize].pos;
 			let rx = b[0] - a[0];
 			let rz = b[2] - a[2];
 			let rl = (rx * rx + rz * rz).sqrt();
-			let along = if rl > 0.0 { (car.vel[0] * rx + car.vel[2] * rz) / rl } else { 0.0 };
-			wrong_time = if along < -3.0 { wrong_time + frame_dt } else { 0.0 };
+			let dot = if rl > 0.0 { (car.yaw.sin() * rx + car.yaw.cos() * rz) / rl } else { 1.0 };
+			hud.wrong_way = dot < 0.0 && (clock - clock.floor()) > 0.4;
+			if dot < 0.0 {
+				comm.wrong_way();
+			}
 		} else {
-			stuck_time = 0.0;
-			wrong_time = 0.0;
+			hud.wrong_way = false;
 		}
-		hud.reset_prompt = stuck_time > reset_wait;
-		hud.wrong_way = wrong_time > 1.5;
+		// ai_carc.cpp FUN_00403170: how long no wheel has touched the ground.
+		if phase0 == RaceRules::RACING && racers[0].car.airtime > reset_wait {
+			hud.say(TXT_RESET, "DRUK ENTER/RETURN VOOR RESET");
+		}
 		hud.frame_dt = frame_dt;
-		// A lap done (Tr_finis.cpp): its time against the track's record.
+		// A lap done (Tr_finis.cpp FUN_00456a30): the last one is announced, unless the lap
+		// was the track's record.
 		{
 			let rules = &racers[0].rules;
 			if rules.lap_times.len() > laps_seen {
 				laps_seen = rules.lap_times.len();
 				let lap = *rules.lap_times.last().unwrap();
-				hud.lap_info_new = rules.circuit && (lap_record <= 0.0 || lap < lap_record);
-				if hud.lap_info_new {
+				if rules.circuit && (lap_record <= 0.0 || lap < lap_record) {
 					lap_record = lap;
+				} else if laps_seen as i32 == rules.laps - 1 {
+					hud.say(TXT_LAST_LAP, "LAATSTE RONDE");
 				}
-				hud.lap_info_lap = lap;
-				hud.lap_info_record = lap_record;
-				hud.lap_info_time = if rules.circuit && rules.phase == RaceRules::RACING { 4.0 } else { 0.0 };
 			}
 		}
-		hud.lap_info_time = 0.0f32.max(hud.lap_info_time - frame_dt);
-		hud.warning = if warning_left > 0.0 {
-			hud.lang.get(
-				if catches == 1 { TXT_WARNING_1 } else { TXT_WARNING_2 },
-				if catches == 1 { "EERSTE WAARSCHUWING" } else { "LAATSTE WAARSCHUWING" },
-			)
-		} else {
-			String::new()
-		};
 		hud.money = money;
 		hud.faces.clear();
 		{
 			let mut field: Vec<(usize, i32)> = Vec::new();
 			for (ri, rc) in racers.iter().enumerate() {
 				if !rc.traffic && rc.police == Racer::NONE {
-					field.push((ri, position_of(&racers, ri)));
+					field.push((ri, position_of(&racers, ri, &track)));
 				}
 			}
 			field.sort_by_key(|x| x.1);
@@ -3153,25 +3596,20 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			light_time = 0.0;
 		}
 		{
-			let car_pos = racers[0].car.pos;
-			for am in ambients.iter_mut() {
-				let at = match am.moved {
-					Some(li) => loose.list[li].pos,
-					None => track.objects[am.obj].pos,
-				};
-				let dx = at[0] - car_pos[0];
-				let dz = at[2] - car_pos[2];
-				let d = (dx * dx + dz * dz).sqrt();
-				const REACH: f32 = 600.0;
-				if d < REACH {
-					if am.voice == 0 {
-						am.voice = sound.r#loop(&am.file);
-					}
-					sound.set(am.voice, 1.0 - d / REACH);
-				} else if am.voice != 0 {
+			// A knock ends a scripted one's (Bonus.dso's OnRevive of the barrel organ).
+			ambients.retain(|am| {
+				let knocked = am.moved.is_some_and(|li| loose.list[li].burst);
+				if knocked && am.voice != 0 {
 					sound.stop_voice(am.voice);
-					am.voice = 0;
 				}
+				!knocked
+			});
+			for am in ambients.iter_mut() {
+				let (at, vel) = match am.moved {
+					Some(li) => (loose.list[li].pos, loose.list[li].vel),
+					None => (track.objects[am.obj].pos, [0.0; 3]),
+				};
+				sound.positioned(&mut am.voice, &am.file, &at, &vel);
 			}
 		}
 		for a in animated.values_mut() {
@@ -3183,7 +3621,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		}
 		for rc in racers.iter_mut() {
 			if !rc.pieces.is_empty() {
-				let player = rc.player;
+				let (at, vel) = (rc.car.pos, rc.car.vel);
 				update_pieces(
 					rc,
 					clock,
@@ -3193,11 +3631,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					&textures,
 					&world,
 					&mut debris,
-					&mut || {
-						if player {
-							break_sound(&mut sound, &mut rnd)
-						}
-					},
+					&mut || break_sound(&mut sound, &mut rnd, &at, &vel),
 				);
 			}
 		}
@@ -3210,12 +3644,16 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			fast_left -= frame_dt;
 			fast_left <= 0.0
 		} {
-			fov_target = 60.0; // OnTurnoff: ChangeFOV(0.375)
+			fov_target = camera::FOV; // OnTurnoff: ChangeFOV(0.375)
 		}
-		fov += (fov_target - fov) * (frame_dt / (if fov_target > 60.0 { 1.0 } else { 0.5 })).min(1.0);
+		fov += (fov_target - fov) * (frame_dt / (if fov_target > camera::FOV { 1.0 } else { 0.5 })).min(1.0);
 		{
 			let car_pos = racers[0].car.pos;
-			let car_r = racers[0].car.spec.wheel_front[0].max(8.0) + 4.0;
+			let car_r = racers[0]
+				.model
+				.body
+				.as_ref()
+				.map_or_else(|| racers[0].car.spec.wheel_front[0].max(8.0) + 4.0, |m| mesh_radius_xz(m));
 			for b in bonuses.iter_mut() {
 				let obj = &track.objects[b.obj];
 				let k = bonus_kind(&obj.animation);
@@ -3230,14 +3668,14 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 							turbo = (turbo + k.turbo).min(100.0);
 							racers[0].damage = (racers[0].damage - k.repair).max(0.0);
 							if k.anim == "pw_godm" {
-								invulnerable_left = 20.0; // MakeInvulnerable(20)
+								invulnerable_left = restart(&mut invulnerable_len, invulnerable_left, 20.0); // MakeInvulnerable(20)
 							}
 							if k.anim == "pw_stop" {
-								freeze_left = 6.0;
+								freeze_left = restart(&mut freeze_len, freeze_left, 6.0); // FreezeRacers(6)
 							}
 							if k.anim == "pw_fastf" {
-								fast_left = 4.0;
-								fov_target = 108.0; // ChangeFOV(0.6): 0.6 pi
+								fast_left = restart(&mut fast_len, fast_left, 4.0); // FastForward(4, 4000)
+								fov_target = camera::FOV_FAST; // ChangeFOV(0.6)
 							}
 							if trace {
 								println!(
@@ -3245,9 +3683,8 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 									obj.animation, clock, money, turbo
 								);
 							}
-							message = hud.lang.get(k.text, "");
-							message_time = 3.0;
-							sound.effect(k.sound, 1.0);
+							hud.say(k.text, "");
+							sound.effect(k.sound);
 						}
 					}
 				} else if b.state == Bonus::FADING && clock - b.taken >= 3.0 {
@@ -3261,187 +3698,200 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				}
 			}
 		}
-		// The police (ai_cops.cpp): a waiting car sets off after a racer coming by fast
-		// (at most CopsPerPlayer after the player, CopsPerRacer after each computer racer);
-		// it gives up after ChaseTime, left GiveUpDist chunks behind, or far off.
+		// The police (ai_cops.cpp): a waiting car sets off after a racer 2 chunks
+		// behind it at or over that racer's speed-zone limit (at most CopsPerPlayer
+		// after the player, CopsPerRacer after each computer racer); it gives up
+		// when its tactic is over or the chunk gap passes 50 either way.
+		// Speed zones first (FUN_00412270): triggers 4, 5, 6, 8, of the chunk or of the
+		// drive map node, set a racer's limit.
+		for r in racers.iter_mut() {
+			if r.car.chunk >= 0 {
+				let [a, b] = triggers[r.car.chunk as usize];
+				let node = track.drive.get(r.ai.node.max(0) as usize).map_or(0, |d| d.trigger);
+				for t in [a, b, node] {
+					if let Some(lim) = police_rules.zone_limit(t) {
+						r.zone_limit = lim;
+					}
+				}
+			}
+		}
 		for ri in 0..racers.len() {
-			if racers[ri].police == Racer::NONE || racers[ri].hidden || racers[ri].on_path {
+			if racers[ri].police == Racer::NONE || racers[ri].hidden {
 				continue;
 			}
 			let car_chunk = racers[0].car.chunk;
-			let car_pos = racers[0].car.pos;
-			// behavior.ini: the Supercop sees the player within FrontVisibilityRange chunks
-			// ahead of it, RearVisibilityRange behind.
+			if racers[ri].supercop
+				&& phase0 == RaceRules::RACING
+				&& supercop_near(racers[racers[ri].target].car.chunk, racers[ri].car.chunk, n)
+			{
+				comm.post("SYSTEM_copalert", -1, clock);
+			}
 			{
 				let rc = &mut racers[ri];
-				if rc.supercop && rc.police == Racer::WAITING && phase0 == RaceRules::RACING {
-					let ahead = ((car_chunk - rc.car.chunk) % n + n) % n;
-					if ahead <= supercop_front || n - ahead <= supercop_rear {
-						rc.police = Racer::CHASING;
-						rc.target = 0;
-						rc.plan.begin(&police_rules, police_rules.for_kind("supercop"), &mut cop_rnd);
-						comm.post("SYSTEM_copalert", -1, clock);
-						comm.post("~attack", -1, clock);
+				// The Supercop patrols as a waiting car until it takes up the chase.
+				if rc.supercop && phase0 == RaceRules::RACING && rc.police != Racer::GAVE_UP {
+					let hunting = rc.ai.hunt.state != Hunt::Patrol;
+					rc.police = if hunting { Racer::CHASING } else { Racer::WAITING };
+					if let Some(say) = rc.ai.hunt.say.take() {
+						comm.post(say, -1, clock);
 					}
-				}
-				if rc.supercop && rc.police == Racer::CHASING {
-					// Cheat: left CheatThreshHoldDistance chunks behind, it is put back
-					// CheatReplaceDistance behind the player; wrecked, it is out (knock_out).
+					// Cheat: patrolling CheatThreshHoldDistance chunks behind, it is put back
+					// CheatReplaceDistance behind the player (FUN_0041f070); wrecked, it is out.
 					let behind = ((car_chunk - rc.car.chunk) % n + n) % n;
-					if supercop_cheat && behind > supercop_cheat_far && behind < n / 2 {
+					if !hunting && supercop_cheat && behind >= supercop_cheat_far && behind < n / 2 {
 						rc.car.place(&world, &track, ((car_chunk - supercop_cheat_put) % n + n) % n, 0.0);
 					}
-					if rc.damage >= 1100.0 {
-						rc.police = Racer::GAVE_UP;
+					// 0x421490, asked only in these states (FUN_0041e910): its car a wreck, it
+					// stays where it is with the handbrake on.
+					if rc.damage >= 1100.0
+						&& (rc.ai.breaks_free() || matches!(rc.ai.hunt.state, Hunt::Patrol | Hunt::Chase))
+					{
+						rc.ai.knock_out();
 						comm.post("~knock_out", -1, clock);
 					}
-					rc.chase_time = 0.0;
 				}
 			}
 			if racers[ri].police == Racer::WAITING && !racers[ri].supercop && phase0 == RaceRules::RACING {
-				for i in 0..racers.len() {
+				// FUN_00412e20: the racer exactly 2 chunks behind the cop, at or over
+				// its zone limit; the player over that of the zone the cop is in, only if no
+				// rival is. At most twelve police cars at once.
+				let own = police_rules.zone_limit(zone_at(&triggers, racers[ri].car.chunk, false)).unwrap_or(0.0);
+				let out = racers.iter().filter(|c| c.police == Racer::CHASING && !c.supercop).count();
+				let want = ((racers[ri].car.chunk - 2) % n + n) % n;
+				for i in (1..racers.len()).chain([0]) {
 					let t = &racers[i];
-					if !t.racing() || t.arrested || t.rules.phase != RaceRules::RACING {
+					if !t.racing() || t.rules.phase != RaceRules::RACING {
 						continue;
 					}
-					let ex = racers[ri].car.pos[0] - t.car.pos[0];
-					let ez = racers[ri].car.pos[2] - t.car.pos[2];
 					let limit = if t.player { police_rules.cops_per_player } else { police_rules.cops_per_racer };
-					if ex * ex + ez * ez < 150.0 * 150.0 && t.car.speed_kmh() > 60.0 && chasing(&racers, i) < limit {
+					let speed = t.car.speed_kmh() / 3.6;
+					let over = if t.player { speed > own } else { speed >= t.zone_limit };
+					if t.car.chunk != want || !over {
+						continue;
+					}
+					if out < 12 && chasing(&racers, i) < limit {
 						let rc = &mut racers[ri];
 						rc.police = Racer::CHASING;
 						rc.target = i;
 						rc.chase_time = 0.0;
+						rc.ai.stuck = -3.0;
 						rc.plan.begin(&police_rules, police_rules.for_kind(&rc.car.spec.name), &mut cop_rnd);
-						break;
 					}
+					break;
 				}
 			}
+			// The megaphone sounds from the first cop after the player (FUN_004072b0).
+			let first_cop =
+				racers.iter().find(|c| c.police == Racer::CHASING && c.target == 0).map(|c| (c.car.pos, c.car.vel));
 			let ti = racers[ri].target;
-			let t_pos = racers[ti].car.pos;
 			let t_chunk = racers[ti].car.chunk;
-			let t_arrested = racers[ti].arrested;
 			let t_phase = racers[ti].rules.phase;
 			let rc = &mut racers[ri];
-			let dx = rc.car.pos[0] - t_pos[0];
-			let dz = rc.car.pos[2] - t_pos[2];
-			let d = (dx * dx + dz * dz).sqrt();
 			if rc.police == Racer::CHASING {
 				rc.chase_time += frame_dt;
-				let behind = ((t_chunk - rc.car.chunk) % n + n) % n;
-				let lost = !rc.supercop
-					&& (d > 3000.0
-						|| rc.chase_time > police_rules.chase_time
-						|| (behind > police_rules.give_up_chunks && behind < n / 2));
-				if lost || phase0 != RaceRules::RACING || t_arrested || t_phase != RaceRules::RACING {
+				// Give up when the chunk gap to the target passes 50 either way
+				// (ai_cfun.cpp FUN_00405590); no chase-time limit in the new AI.
+				let mut diff = ((t_chunk - rc.car.chunk) % n + n) % n;
+				if diff > n / 2 {
+					diff -= n;
+				}
+				let lost = !rc.supercop && (diff.abs() > 50 || rc.plan.over);
+				let out = rc.ai.hunt.state == Hunt::KnockedOut;
+				if !out && (lost || phase0 != RaceRules::RACING || t_phase != RaceRules::RACING) {
 					rc.police = Racer::GAVE_UP;
 				}
 			}
-			// MEGAPHONE: a call as the step begins (MEGA_0..3), from where the cop is.
-			if rc.police == Racer::CHASING && rc.plan.tactic >= 0 && !rc.plan.step_started {
-				rc.plan.step_started = true;
+			// MEGAPHONE: one call after another all through the step (FUN_00408370); the
+			// radio drops those that come while it is busy.
+			if rc.police == Racer::CHASING && rc.plan.tactic >= 0 {
 				let ct = &police_rules.tactics[rc.plan.tactic as usize];
-				if ct.steps[rc.plan.step].0 == CopAction::MEGAPHONE {
-					let pd = ((rc.car.pos[0] - car_pos[0]) * (rc.car.pos[0] - car_pos[0])
-						+ (rc.car.pos[2] - car_pos[2]) * (rc.car.pos[2] - car_pos[2]))
-						.sqrt();
-					if pd < 500.0 {
-						sound.effect(&format!("MEGA_{}", random(&mut rnd) % 4), 1.0 - pd / 500.0);
-					}
+				if ct.steps[rc.plan.step].0 == CopAction::MEGAPHONE
+					&& ti == 0 && let Some((at, vel)) = &first_cop
+				{
+					sound.megaphone(at, vel);
 				}
 			}
+			// ... and the Supercop's, beside its target (FUN_00420740).
+			if std::mem::take(&mut rc.ai.hunt.megaphone)
+				&& let Some((at, vel)) = &first_cop
+			{
+				sound.megaphone(at, vel);
+			}
 			// The siren, louder the closer the car to the player.
-			if rc.police == Racer::CHASING {
-				let pd = ((rc.car.pos[0] - car_pos[0]) * (rc.car.pos[0] - car_pos[0])
-					+ (rc.car.pos[2] - car_pos[2]) * (rc.car.pos[2] - car_pos[2]))
-					.sqrt();
-				let v = (1.0 - pd / 1500.0).clamp(0.0, 1.0);
-				if rc.siren == 0 {
-					rc.siren = sound.r#loop("POLITIE_SIRENE");
-				}
-				sound.set(rc.siren, v);
+			if rc.police == Racer::CHASING || rc.police == Racer::ON_PATH {
+				sound.positioned(&mut rc.siren, "POLITIE_SIRENE", &rc.car.pos, &rc.car.vel);
 			} else if rc.siren != 0 {
 				sound.stop_voice(rc.siren);
 				rc.siren = 0;
 			}
 		}
-		// Caught: stopped (under StopSpeed) with a chasing cop beside (within 60) for 3 s. A computer
-		// racer is taken off the road; the player gets two warnings (ev_cops.cpp
-		// 0x43a910: 4 s seen from beside the cop, ARREST_1A/B, ARREST_2A) and the third
-		// time is arrested (ARREST_3A/B), the race over.
-		for i in 0..racers.len() {
-			{
-				let t = &racers[i];
-				if !t.racing() || t.arrested || t.rules.phase != RaceRules::RACING {
-					continue;
+		// A cop that gave up drives like traffic, and is gone once it is over thirty chunks
+		// from the player (FUN_00405480).
+		{
+			let pc = racers[0].car.chunk;
+			for rc in racers.iter_mut() {
+				if rc.police == Racer::GAVE_UP && chunk_diff(pc, rc.car.chunk, n).abs() > 30 {
+					rc.hidden = true;
+					if rc.siren != 0 {
+						sound.stop_voice(rc.siren);
+						rc.siren = 0;
+					}
 				}
 			}
-			let mut cop: Option<usize> = None;
-			for (ci, c) in racers.iter().enumerate() {
-				let ex = c.car.pos[0] - racers[i].car.pos[0];
-				let ez = c.car.pos[2] - racers[i].car.pos[2];
-				if c.police == Racer::CHASING && c.target == i && ex * ex + ez * ez < 60.0 * 60.0 {
-					cop = Some(ci);
-				}
-			}
-			let t = &mut racers[i];
-			t.caught_time = if cop.is_some() && t.car.speed_kmh() < police_rules.stop_speed + 1.0 {
-				t.caught_time + frame_dt
-			} else {
-				0.0
-			};
-			let Some(cop) = cop else { continue };
-			if t.caught_time <= 3.0 {
-				continue;
-			}
-			t.caught_time = 0.0;
-			if !t.player {
-				t.arrested = true;
-				t.rules.phase = RaceRules::ARRESTED;
-				racers[cop].police = Racer::GAVE_UP;
-				continue;
-			}
-			catches += 1;
-			const VOICES: [[&str; 2]; 3] =
-				[["ARREST_1A", "ARREST_1B"], ["ARREST_2A", "ARREST_2A"], ["ARREST_3A", "ARREST_3B"]];
-			sound.effect(VOICES[(catches.min(3) - 1) as usize][(random(&mut rnd) % 2) as usize], 1.0);
-			if catches >= 3 {
-				racers[0].rules.phase = RaceRules::ARRESTED;
-				racers[0].rules.finished_at = 0.0;
-			} else {
-				warning_left = 4.0;
-				warning_cop = Some(cop);
-				racers[cop].police = Racer::GAVE_UP;
-			}
 		}
-		for rc in racers.iter_mut() {
-			if rc.police == Racer::GAVE_UP {
-				rc.ai.skill = 0.4;
-			}
-		}
-		// Traffic: new cars out of sight, old ones gone when far behind.
-		if !traffic.kinds.is_empty() && clock >= next_spawn {
-			next_spawn = clock + 0.5;
+		// Traffic: the speed of its zone and the roads it leaves by, as it comes into
+		// another chunk (FUN_00415640, FUN_004153a0); gone when out of sight (FUN_00415d20).
+		if !traffic.kinds.is_empty() {
 			let car_chunk = racers[0].car.chunk;
 			let mut with = 0;
 			let mut against = 0;
+			let mut taken: Vec<usize> =
+				racers.iter().filter_map(|rc| rc.ai.traffic.exit.as_ref().map(|e| e.2)).collect();
 			for rc in racers.iter_mut() {
 				if !rc.traffic {
 					continue;
 				}
-				let mut d = ((rc.car.chunk - car_chunk) % n + n) % n;
-				if d > n / 2 {
-					d -= n;
+				let chunk = rc.car.chunk;
+				let yielding = rc.ai.traffic.yielding.is_some();
+				if chunk != rc.was_chunk && chunk >= 0 && rc.ai.traffic.exit.is_none() && !yielding {
+					rc.was_chunk = chunk;
+					for &(pi, side) in &exits {
+						let pa = &paths[pi];
+						let always = pa.r#type == Path::EXIT_TRAFFIC_ALWAYS;
+						if pa.start == chunk
+							&& side != rc.ai.against
+							&& (always || (!taken.contains(&pi) && random(&mut rnd) % 100 < 50))
+						{
+							taken.push(pi);
+							let points = pa.points.iter().map(|p| [p.x, p.y, p.z]).collect();
+							rc.ai.traffic.exit = Some((Rc::new(points), 0, pi));
+							break;
+						}
+					}
+					for t in triggers[chunk as usize] {
+						match t {
+							4 | 5 | 6 | 8 => {
+								rc.ai.traffic.zone_speed = traffic_zone_speed(t, rc.ai.traffic.flags, limits);
+							}
+							44 => rc.ai.traffic.parked = true,
+							_ => {}
+						}
+					}
 				}
-				if !(-12..=40).contains(&d) {
+				if chunk_diff(chunk, car_chunk, n).abs() > visible || rc.ai.traffic.gone {
 					rc.car.chunk = -999; // gone
-				} else if rc.ai.skill > 0.0 {
+				} else if !rc.ai.against {
 					with += 1;
 				} else {
 					against += 1;
 				}
 			}
 			for rc in racers.iter_mut() {
+				if rc.car.chunk == -999
+					&& let Some(v) = rc.horn.take()
+				{
+					sound.stop_voice(v);
+				}
 				if rc.car.chunk == -999 && rc.engine_voice != 0 {
 					sound.stop_voice(rc.engine_voice);
 					rc.engine_voice = 0;
@@ -3449,55 +3899,67 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			}
 			let mut first = true;
 			racers.retain(|rc| std::mem::replace(&mut first, false) || rc.car.chunk != -999);
-			let want_with = with < traffic.max_with;
-			let want_against = against < traffic.max_against;
-			if (want_with || want_against) && !track.drive.is_empty() {
-				let go_with = want_with && (!want_against || random(&mut rnd) % 2 != 0);
-				for _tries in 0..20 {
-					let i = random(&mut rnd) as usize % track.drive.len();
-					let d = ((node_chunk[i] - car_chunk) % n + n) % n;
-					if !(14..=34).contains(&d) || node_with[i] != go_with || track.drive[i].next < 0 {
+			// New ones at the edge of sight the way the player faces (FUN_0041ca20): each
+			// missing one has a chance of one in five a frame, on a side of the road with at
+			// least two lanes there (FUN_0041cae0).
+			let ahead = {
+				let car = &racers[0].car;
+				let (a, b) = (track.road_centre(car_chunk), track.road_centre(car_chunk + 1));
+				car.yaw.sin() * (b[0] - a[0]) + car.yaw.cos() * (b[2] - a[2]) >= 0.0
+			};
+			let edge = (car_chunk + if ahead { visible - 1 } else { 1 - visible }).rem_euclid(n);
+			for (go_with, missing) in [(true, traffic.max_with - with), (false, traffic.max_against - against)] {
+				let lanes: Vec<usize> = (0..track.drive.len())
+					.filter(|&i| node_chunk[i] == edge && node_with[i] == go_with && track.drive[i].next >= 0)
+					.collect();
+				for _ in 0..missing {
+					if frame_dt > 1.0 / 15.0 || random(&mut rnd) % 10 < 8 || lanes.len() < 2 {
 						continue;
 					}
+					let i = lanes[random(&mut rnd) as usize % lanes.len()];
 					let dn = &track.drive[i];
-					let mut clear = true;
-					for o in &racers {
-						let dx = o.car.pos[0] - dn.pos[0];
-						let dz = o.car.pos[2] - dn.pos[2];
-						clear = clear && dx * dx + dz * dz > 80.0 * 80.0;
+					// FUN_0041cfb0: no car within a chunk of it on its side, no traffic (nor the
+					// player) within four.
+					let clear = racers.iter().all(|o| {
+						let d = chunk_diff(o.car.chunk, edge, n).abs();
+						let node = o.ai.node.max(0) as usize;
+						let side = node_with.get(node).is_none_or(|&w| w == go_with);
+						o.hidden || !side || d > 4 || (d > 1 && !o.traffic && !o.player)
+					});
+					if dn.flags & 4 != 0 || !clear || racers.len() >= racers_capacity {
+						continue;
 					}
-					if !clear || racers.len() >= racers_capacity {
-						break;
-					}
-					let spec = traffic.pick(random(&mut rnd)).unwrap();
+					let Some(kind) = traffic.pick(random(&mut rnd)) else { break };
 					let mut t = Racer { traffic: true, ..Default::default() };
-					t.car.spec = spec.clone();
-					t.model = models.entry(spec.animation.clone()).or_default().clone();
+					t.car.spec = kind.spec.clone();
+					t.model = models.entry(kind.spec.animation.clone()).or_default().clone();
+					let bounds =
+						t.model.body.as_ref().map_or(([-8.0, 0.0, -20.0], [8.0, 12.0, 20.0]), |m| (m.min, m.max));
+					t.car.make_traffic(bounds, t.model.corners(), t.model.bumpers());
 					let q = &track.drive[dn.next as usize].pos;
 					t.car.place_at(&world, &dn.pos, (q[0] - dn.pos[0]).atan2(q[2] - dn.pos[2]));
-					// A steady 45..60 km/h (stored as a share of the car's top speed; negative
-					// marks a car coming the other way, for the counts).
-					let cruise = (45.0 + (random(&mut rnd) % 16) as f32) / spec.top_speed.max(50.0);
-					t.ai.skill = if go_with { cruise } else { -cruise };
+					t.ai.traffic.flags = kind.flags;
+					t.ai.traffic.zone_speed =
+						traffic_zone_speed(zone_at(&triggers, edge, !go_with), kind.flags, limits);
+					t.ai.race_lanes = Some(node_with.clone());
+					t.ai.against = !go_with;
 					t.ai.node = i as i32;
+					t.was_chunk = edge;
 					t.rules.phase = RaceRules::RACING;
 					t.car.vel[0] = t.car.yaw.sin() * 10.0;
 					t.car.vel[2] = t.car.yaw.cos() * 10.0;
 					racers.push(t);
-					break;
 				}
 			}
 		}
+		let busy = nodes_taken(&racers);
 		for rc in racers.iter_mut() {
-			// Fallen off the world, or stuck for long: back on the road.
+			// Fallen off the world: back on the road.
 			if rc.car.airborne && rc.car.vel[1] < -40.0 {
-				rc.respawn(&world, clock, &track);
+				rc.respawn(&world, clock, &track, &busy);
 			}
-			rc.stuck =
-				if rc.car.speed_kmh() < 3.0 && rc.rules.phase == RaceRules::RACING { rc.stuck + frame_dt } else { 0.0 };
-			if rc.stuck > (if rc.player && !autopilot { 1e9 } else { 8.0 }) {
-				rc.respawn(&world, clock, &track);
-				rc.stuck = 0.0;
+			if std::mem::take(&mut rc.ai.hunt.lost) || rc.spins_wildly(frame_dt) {
+				rc.respawn(&world, clock, &track, &busy);
 			}
 			rc.remember(clock);
 		}
@@ -3524,7 +3986,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				car.speed_kmh(),
 				car.gear,
 				racers[0].rules.lap,
-				position_of(&racers, 0),
+				position_of(&racers, 0, &track),
 				cars,
 				chasing,
 				cops,
@@ -3539,127 +4001,222 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				if car.airborne { "  air" } else { "" },
 				if car.touching_wall { "  WALL" } else { "" }
 			);
+			// Testing: A2_TRACE=3 the rivals as well.
+			if trace_env.as_deref().is_some_and(|t| t.starts_with('3')) {
+				for (i, rc) in racers.iter().enumerate().filter(|(_, rc)| rc.racing()) {
+					let (c, a) = (&rc.car, &rc.ai);
+					println!(
+						"  rival {} chunk {} at {:.0} {:.0} {:.0} yaw {:.2} {:.1} km/h spin {:.1} node {} wheels {:.1} steer {:.2} stuck {:.1} damage {:.0}{}{}{}",
+						i,
+						c.chunk,
+						c.pos[0],
+						c.pos[1],
+						c.pos[2],
+						c.yaw,
+						c.speed_kmh(),
+						c.yaw_rate,
+						a.node,
+						c.wheel_speed[1],
+						c.steer,
+						a.stuck,
+						rc.damage,
+						if c.touching_wall { "  WALL" } else { "" },
+						if c.airborne { "  air" } else { "" },
+						if c.sliding { "  sliding" } else { "" }
+					);
+				}
+			}
 			let _ = std::io::stdout().flush();
 			next_trace += if trace_env.as_deref().is_some_and(|t| t.starts_with('2')) { 0.2 } else { 1.0 };
 		}
 
-		// The camera: behind and above, following smoothly; or the driver's view.
+		// The camera (cm_main.cpp FUN_004390d0): behind where the car goes; or the driver's.
 		let car = &racers[0].car;
-		let (right, up, fwd) = car.axes();
+		let ppose = racers[0].pose(alpha);
+		let (right, up, fwd) = axes_for(&car.up, ppose.yaw);
+		let subject = camera::Subject { pos: ppose.pos, right, up, fwd, vel: car.vel };
 		let mut eye = [0.0f32; 3];
-		let mut target = [0.0f32; 3];
-		if let Some(wc) = warning_cop
-			&& warning_left > 0.0
-		{
-			// 0x43a690: from 40 beyond the cop, 30 up, at the player.
-			let wcar = &racers[wc].car;
-			let wx = wcar.pos[0] - car.pos[0];
-			let wz = wcar.pos[2] - car.pos[2];
-			let wl = (wx * wx + wz * wz).sqrt().max(1.0);
-			eye[0] = wcar.pos[0] + wx / wl * 40.0;
-			eye[1] = wcar.pos[1] + 30.0;
-			eye[2] = wcar.pos[2] + wz / wl * 40.0;
-			target = [car.pos[0], car.pos[1] + 8.0, car.pos[2]];
-		} else if camera >= 2 {
+		let mut target = subject.above(10.0);
+		let mut view_up = [0.0f32, 1.0, 0.0];
+		let mut driver_view = false;
+		if racers[0].rules.phase == RaceRules::FINISHED {
+			eye = *finish_eye.get_or_insert_with(|| {
+				let at = track.road.chunks[(car.chunk + 3).rem_euclid(n) as usize].pos;
+				[at[0], at[1] + 40.0, at[2]]
+			});
+			target = subject.above(20.0);
+		} else if matches!(racers[0].rules.phase, RaceRules::TIME_UP | RaceRules::TOTAL_LOSS) {
+			// 0x43bc20, 0x43bd60: from where mode 1 is, round the car once in 8 s.
+			let round = std::f32::consts::TAU * orbit / 8.0;
+			cam.fixed(&subject, 25.0, [52.5 * round.sin(), -52.5 * round.cos()], frame_dt);
+			orbit += frame_dt;
+			eye = cam.eye;
+		} else if phase0 == RaceRules::RACING && keyispressed(b'3' as i32) {
+			// Mode 4, from ahead of the car.
+			cam.fixed(&subject, 20.0, [0.0, 75.0], frame_dt);
+			eye = cam.eye;
+		} else if camera == 2 || camera == 3 {
 			let dir = if camera == 2 { &right } else { &fwd };
 			for i in 0..3 {
-				eye[i] = car.pos[i] + dir[i] * 45.0 + up[i] * 12.0;
-				target[i] = car.pos[i] + up[i] * 6.0;
+				eye[i] = ppose.pos[i] + dir[i] * 45.0 + up[i] * 12.0;
+				target[i] = ppose.pos[i] + up[i] * 6.0;
 			}
-		} else if camera == 0 {
-			let want = [car.pos[0] - car.yaw.sin() * 55.0, car.pos[1] + 22.0, car.pos[2] - car.yaw.cos() * 55.0];
-			let k = 1.0 - (-8.0 * frame_dt).exp();
+		} else if camera == 1 {
+			// View 3: fixed in the car, which is not drawn, and leaning with it.
+			driver_view = true;
+			view_up = up;
+			eye = camera::Follow::place(&subject, [0.0, 12.0], 15.5);
 			for i in 0..3 {
-				cam[i] += (want[i] - cam[i]) * k;
-			}
-			eye = cam;
-			target[0] = car.pos[0] + fwd[0] * 20.0;
-			target[1] = car.pos[1] + 10.0;
-			target[2] = car.pos[2] + fwd[2] * 20.0;
-		} else {
-			for i in 0..3 {
-				eye[i] = car.pos[i] + up[i] * 14.0 + fwd[i] * 4.0;
 				target[i] = eye[i] + fwd[i] * 50.0;
 			}
+		} else {
+			match camera {
+				5 => cam.fixed(&subject, 30.0, [0.0, -80.0], frame_dt),
+				_ => {
+					cam.set_view(if camera == 0 { opt.car + 5 } else { camera });
+					cam.chase(&subject, frame_dt);
+				}
+			}
+			eye = cam.eye;
 		}
 
+		if fast.is_some() {
+			undrawn = (undrawn + 1) % 60;
+			if undrawn != 0 {
+				continue;
+			}
+		}
 		let Some((w, h)) = sys_gl_begin_frame() else { break };
-		gl_perspective(fov * PI / 180.0, w as f32 / h as f32, 2.0, 30000.0);
+		let aspect = w as f32 / h as f32;
+		gl_perspective(camera::vertical_fov(fov, aspect), aspect, camera::near_plane(fov), camera::FAR);
 		glEnable(GL_DEPTH_TEST);
 		glDepthFunc(GL_LEQUAL);
-		glDisable(GL_CULL_FACE);
+		// The original sets no cull mode: Direct3D's default drops the faces that turn
+		// counterclockwise on the screen.
+		glEnable(GL_CULL_FACE);
+		glFrontFace(GL_CW);
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE as GLint);
-		gl_look_at(&eye, &target);
+		gl_look_at_up(&eye, &target, &view_up);
 		r.eye = eye;
+		sound.listen(&eye, &target);
+		// FUN_00457040, over all there is; the dashboard is nearer than it starts.
+		if fog {
+			glEnable(GL_FOG);
+			glFogi(GL_FOG_MODE, GL_LINEAR as GLint);
+			glFogfv(GL_FOG_COLOR, [180.0 / 255.0, 180.0 / 255.0, 200.0 / 255.0, 1.0f32].as_ptr());
+			glFogf(GL_FOG_START, 3.5);
+			glFogf(GL_FOG_END, 1000.0);
+		}
 		if let Some(sky) = sky
 			&& !sky.is_empty()
 			&& let Some(m) = meshes.get(&sky[0].mesh)
 		{
 			glPushMatrix();
 			glTranslatef(eye[0], eye[1], eye[2]);
+			glScalef(10.0, 4.0, 10.0);
 			glDepthMask(GL_FALSE);
 			r.draw_mesh(&m, textures.get(&sky[0].texture), None);
 			glDepthMask(GL_TRUE);
 			glPopMatrix();
 		}
 		let c = if car.chunk < 0 { 0 } else { car.chunk };
-		// game.ini [OPTIONS] visiblechunks=25, either way along the road.
-		for k in -25..=25 {
-			r.draw_chunk(&track.road.chunks[(((c + k) % n + n) % n) as usize], &road_tex);
+		// game.ini [OPTIONS] visiblechunks, the way the camera looks (FUN_0044df70).
+		let first = {
+			let here = world.nearest_chunk(eye[0], eye[2], c).clamp(0, n - 1);
+			let from = here.min((n - 2).max(0));
+			let a = &track.road.chunks[from as usize].pos;
+			let b = &track.road.chunks[((from + 1) % n) as usize].pos;
+			let (mut dot, mut road, mut view) = (0.0f32, 0.0f32, 0.0f32);
+			for i in 0..3 {
+				let (along, look) = (b[i] - a[i], target[i] - eye[i]);
+				dot += along * look;
+				road += along * along;
+				view += look * look;
+			}
+			camera::first_chunk(here, dot / (road * view).sqrt().max(1e-6), n, visible)
+		};
+		let seen = |chunk: i32| camera::chunk_visible(chunk, first, n, visible);
+		for k in 0..=visible.min(n - 1) {
+			r.draw_chunk_batched(&track.road.chunks[((first + k) % n) as usize], &road_tex);
 		}
+		r.flush_chunk_batch(&road_tex);
+		r.begin_objects();
 		for (oi, o) in track.objects.iter().enumerate() {
 			if (police_on && (o.r#type == 9 || o.r#type == 28)) || o.r#type == 25 || loose.loose(oi) {
 				continue; // drawn as cars, as pick-ups, and where they were knocked to
 			}
-			let d = ((o.chunk - c) % n + n) % n;
-			if d > 25 && d < n - 25 {
+			if !seen(o.chunk) {
 				continue;
 			}
 			let Some(frames) = track.animation(&o.animation) else { continue };
 			if frames.is_empty() {
 				continue;
 			}
-			let mut fi = 0usize;
-			if let Some(a) = animated.get(&oi) {
-				fi = a.frames[a.step].0.clamp(0, frames.len() as i32 - 1) as usize;
+			// Animated objects (type 12) and traffic lights (type 4) step through their
+			// animation's frames in time, and a car-shaped object (9/28, only reached
+			// with the police off) shows its body; every other object's animation is
+			// its parts drawn together (a scripted bin's back panel plus its body).
+			let single: Option<usize> = if let Some(a) = animated.get(&oi) {
+				Some(a.frames[a.step].0.clamp(0, frames.len() as i32 - 1) as usize)
 			} else if o.r#type == 4 {
-				fi = LIGHT_CYCLE[light_step].0.min(frames.len() as i32 - 1) as usize;
+				Some(LIGHT_CYCLE[light_step].0.min(frames.len() as i32 - 1) as usize)
+			} else if o.r#type == 12 || o.r#type == 9 || o.r#type == 28 {
+				Some(0)
+			} else {
+				None
+			};
+			if let Some(fi) = single {
+				if let Some(m) = meshes.get(&frames[fi].mesh) {
+					r.object_mesh(textures.get(&frames[fi].texture), &m, o.pos, o.rot);
+				}
+			} else {
+				for fr in frames {
+					if let Some(m) = meshes.get(&fr.mesh) {
+						r.object_mesh(textures.get(&fr.texture), &m, o.pos, o.rot);
+					}
+				}
 			}
-			let Some(m) = meshes.get(&frames[fi].mesh) else { continue };
-			glPushMatrix();
-			glTranslatef(o.pos[0], o.pos[1], o.pos[2]);
-			gl_rotate(o.rot[1], 0.0, 1.0, 0.0);
-			gl_rotate(o.rot[0], 1.0, 0.0, 0.0);
-			gl_rotate(o.rot[2], 0.0, 0.0, 1.0);
-			r.draw_mesh(&m, textures.get(&frames[fi].texture), None);
-			glPopMatrix();
 		}
-		// The cars' shadows (gfx_shdw.cpp): s_shadow's square stretched over the body's
-		// box, each corner dropped onto the ground under it, blended SRCALPHA,
-		// INVSRCALPHA.
-		if shadow_tex != 0 && alpha_on {
-			r.bind(shadow_tex);
-			glDisable(GL_ALPHA_TEST); // bind's colour-key test would drop the half-dark
+		r.flush_objects();
+		// The cars' shadows (gfx_shdw.cpp), blended SRCALPHA, INVSRCALPHA, on the square
+		// under the body's box, each corner dropped onto the ground.
+		if alpha_on {
 			glDepthMask(GL_FALSE);
 			glEnable(GL_BLEND);
 			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-			glColor4f(0.0, 0.0, 0.0, 0.5);
 			for rc in &racers {
-				let d = ((rc.car.chunk - c) % n + n) % n;
-				if (d > 25 && d < n - 25) || rc.hidden {
+				if !seen(rc.car.chunk) || rc.hidden {
 					continue;
 				}
+				// 0x443710: the player's is plain half black (FUN_00443770), the others'
+				// s_shadow (FUN_00443ef0), only within 6 chunks of the player and as
+				// strong as the car's light is bright.
+				if rc.player {
+					glDisable(GL_TEXTURE_2D);
+					glDisable(GL_ALPHA_TEST);
+					glColor4ub(0, 0, 0, 128);
+				} else {
+					let d = ((rc.car.chunk - c) % n + n) % n;
+					if (d >= 6 && d <= n - 6) || shadow_tex == 0 {
+						continue;
+					}
+					r.bind(shadow_tex);
+					glDisable(GL_ALPHA_TEST); // bind's colour-key test would drop the half-dark
+					let l = (rc.light.iter().sum::<f32>() / (3.0 * 255.0)).clamp(0.0, 1.0);
+					glColor4f(l, l, l, l);
+				}
 				let Some(b) = &rc.model.body else { continue };
-				let (right, _up, fwd) = rc.car.axes();
+				let pose = rc.pose(alpha);
+				let (right, _up, fwd) = axes_for(&rc.car.up, pose.yaw);
 				let corner = [[b.min[0], b.min[2]], [b.min[0], b.max[2]], [b.max[0], b.max[2]], [b.max[0], b.min[2]]];
 				const UV: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
 				glBegin(GL_TRIANGLE_FAN);
 				for k in 0..4 {
-					let x = rc.car.pos[0] + right[0] * corner[k][0] + fwd[0] * corner[k][1];
-					let z = rc.car.pos[2] + right[2] * corner[k][0] + fwd[2] * corner[k][1];
-					let y = world.ground(x, z, rc.car.pos[1] + 20.0, rc.car.chunk).map_or(rc.car.pos[1], |g| g.y);
+					let x = pose.pos[0] + right[0] * corner[k][0] + fwd[0] * corner[k][1];
+					let z = pose.pos[2] + right[2] * corner[k][0] + fwd[2] * corner[k][1];
+					let y = world.ground(x, z, pose.pos[1] + 20.0, rc.car.chunk).map_or(pose.pos[1], |g| g.y);
 					glTexCoord2f(UV[k][0], UV[k][1]);
-					glVertex3f(x, y + 0.4, z);
+					glVertex3f(x, y + 1.0, z);
 				}
 				glEnd();
 			}
@@ -3668,18 +4225,27 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			glDepthMask(GL_TRUE);
 		}
 		for rc in &racers {
-			let d = ((rc.car.chunk - c) % n + n) % n;
-			if (d <= 25 || d >= n - 25) && !rc.hidden {
+			// The driver's view hides the player's car (FUN_004390d0, its +0x54).
+			if seen(rc.car.chunk) && !rc.hidden && !(driver_view && rc.player) {
 				let mut tint = [0.0f32; 4];
 				for k in 0..3 {
-					tint[k] = (rc.light + track.info.ambient[k] as f32).min(255.0) / 255.0;
+					tint[k] = (rc.light[k] + track.info.ambient[k] as f32).min(255.0) / 255.0;
 				}
 				tint[3] = 1.0;
-				draw_car(&r, &rc.car, &rc.model, rc.damage <= rc.damage_model.window as f32, rc.phase, Some(&tint));
-				draw_pieces(&r, rc);
+				let pose = rc.pose(alpha);
+				draw_car(
+					&r,
+					&rc.car,
+					&rc.model,
+					rc.damage <= rc.damage_model.window as f32,
+					rc.phase,
+					Some(&tint),
+					pose,
+				);
+				draw_pieces(&r, rc, pose);
 			}
 		}
-		loose.draw(&r, c, n, 25, &track);
+		loose.draw(&r, first + visible / 2 + 1, n, visible / 2 + 1, &track);
 		for v in &vehicles {
 			if !v.active {
 				continue;
@@ -3691,7 +4257,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				if let Some(g) = world.ground(p[0], p[2], p[1] + 30.0, world.nearest_chunk(p[0], p[2], c)) {
 					shown.pos[1] = g.y;
 				}
-				draw_car(&r, &shown, &v.model, true, 0, None);
+				draw_car(&r, &shown, &v.model, true, 0, None, CarPose::of(&shown));
 				continue;
 			}
 			let Some(mesh) = &v.mesh else { continue };
@@ -3699,6 +4265,13 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			glTranslatef(p[0], p[1], p[2]);
 			gl_rotate(yaw * 180.0 / PI, 0.0, 1.0, 0.0);
 			r.draw_mesh(mesh, v.tex, None);
+			if let Some((tail, tex)) = &v.tail {
+				glPushMatrix();
+				glTranslatef(0.026, 7.06, -77.584); // 0x463a87
+				gl_rotate(clock * 1440.0, 1.0, 0.0, 0.0);
+				r.draw_mesh(tail, *tex, None);
+				glPopMatrix();
+			}
 			if let Some(rotor) = &v.rotor {
 				gl_rotate(clock * 1440.0, 0.0, 1.0, 0.0);
 				r.draw_mesh(rotor, v.rotor_tex, None);
@@ -3708,7 +4281,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 		for b in &debris {
 			glPushMatrix();
 			glTranslatef(b.pos[0], b.pos[1], b.pos[2]);
-			gl_rotate(-b.yaw * 180.0 / PI, 0.0, 1.0, 0.0);
+			gl_rotate(b.yaw * 180.0 / PI + b.def.rot[1], 0.0, 1.0, 0.0);
 			gl_rotate(b.def.rot[0], 1.0, 0.0, 0.0);
 			gl_rotate(b.def.rot[2], 0.0, 0.0, 1.0);
 			r.draw_mesh(&b.mesh, b.tex, None);
@@ -3751,7 +4324,10 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				if (d > 12 && d < n - 12) || rc.hidden {
 					continue;
 				}
-				let (rr, uu, ff) = rc.car.axes();
+				let pose = rc.pose(alpha);
+				// The lamps and beacons are on the body.
+				let ((rr, uu, ff), origin, _) =
+					rc.car.body_pose(axes_for(&rc.car.up, pose.yaw), pose.pos, pose.suspension);
 				let dot = f[0] * ff[0] + f[1] * ff[1] + f[2] * ff[2];
 				let glow = |frame: usize, at: &[f32; 3], bright: f32| {
 					if bright <= 0.0 || frame >= rc.model.frames.len() {
@@ -3761,7 +4337,7 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 					let mut side = -1;
 					while side <= 1 {
 						glPushMatrix();
-						gl_mult_world(&rr, &uu, &ff, &rc.car.pos);
+						gl_mult_world(&rr, &uu, &ff, &origin);
 						glTranslatef(at[0] * side as f32, at[1], at[2]);
 						gl_rotate(bright * 1500.0 * 360.0 / 1024.0, 0.0, 0.0, 1.0);
 						glScalef(bright, bright, bright);
@@ -3772,21 +4348,43 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 				};
 				if rc.damage <= rc.damage_model.lights as f32 {
 					glow(3, &rc.car.spec.light_front, 0.0f32.max(((0.0f32.min(dot)).abs() - 0.6) * 3.5));
-					glow(4, &rc.car.spec.light_rear, 0.0f32.max(((0.0f32.min(-dot)).abs() - 0.6) * 3.5));
+					let rear = 0.0f32.max(((0.0f32.min(-dot)).abs() - 0.6) * 3.5);
+					glow(4, &rc.car.spec.light_rear, rear);
+					// Drawn again, so brighter: the player's while braking or reversing
+					// (0x46f317, FUN_00436850), traffic's always (0x415e03).
+					if rc.traffic || rc.player && player_in.brake > 0.5 {
+						glow(4, &rc.car.spec.light_rear, rear);
+					}
 				}
-				if rc.siren != 0
+				// The beacons flash in every state but traffic-like, after giving up
+				// (FUN_00436dc0's state != 25), and not on a car still waiting beside the
+				// road (0x407352).
+				if rc.police != Racer::NONE
+					&& rc.police != Racer::GAVE_UP
+					&& (rc.police != Racer::WAITING || rc.supercop)
 					&& let Some(beacon) = &beacon
 				{
-					let sc = 0.0f32.max((dot.abs() - 0.6) * 12.0);
+					// Both beacons turn the same way at 6000/1024 turns a second (the
+					// left starting half a turn ahead), and each flashes by the dot of
+					// the camera direction with its own turned forward (car_whl.cpp).
+					let fr = f[0] * rr[0] + f[1] * rr[1] + f[2] * rr[2];
+					let spin = clock * 6000.0 * 360.0 / 1024.0;
 					let mut side = -1;
-					while side <= 1 && sc > 0.0 {
-						glPushMatrix();
-						gl_mult_world(&rr, &uu, &ff, &rc.car.pos);
-						glTranslatef(3.2 * side as f32, 15.0, -2.8);
-						gl_rotate(clock * 6000.0 * 360.0 / 1024.0 * side as f32, 0.0, 1.0, 0.0);
-						glScalef(sc, sc, sc);
-						r.draw_mesh(beacon, beacon_tex, None);
-						glPopMatrix();
+					while side <= 1 {
+						// FUN_00436b90: one start for both, the left half a turn on.
+						let phase = (rc.entry as f32 * 197.0) % 360.0 + if side < 0 { 180.0 } else { 0.0 };
+						let th = (spin + phase) * PI / 180.0;
+						let bdot = th.sin() * fr + th.cos() * dot;
+						let sc = 0.0f32.max((bdot.abs() - 0.6) * 12.0);
+						if sc > 0.0 {
+							glPushMatrix();
+							gl_mult_world(&rr, &uu, &ff, &origin);
+							glTranslatef(3.2 * side as f32, 15.0, -2.8);
+							gl_rotate(spin + phase, 0.0, 1.0, 0.0);
+							glScalef(sc, sc, sc);
+							r.draw_mesh(beacon, beacon_tex, None);
+							glPopMatrix();
+						}
 						side += 2;
 					}
 				}
@@ -3796,39 +4394,45 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 			glDepthMask(GL_TRUE);
 		}
 		// The pick-ups turn (OnInit: anglespeed 600, in 1024ths of a turn a second) and
-		// pulse (OnFramecall: 1 + 0.3 sin(pi t)); taken, they shrink away (OnFadeout).
+		// pulse (OnFramecall: 1 + 0.3 sin(pi t)); taken, they shrink away. All are drawn translucent (shademode 1: SRCALPHA blend, no
+		// depth write), from their vertex alpha.
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glDepthMask(GL_FALSE);
 		for b in &bonuses {
 			let obj = &track.objects[b.obj];
-			let d = ((obj.chunk - c) % n + n) % n;
 			let Some(mesh) = &b.mesh else { continue };
-			if b.state == Bonus::GONE || (d > 25 && d < n - 25) {
+			if b.state == Bonus::GONE || !seen(obj.chunk) {
 				continue;
 			}
 			let prefix: String = obj.animation.chars().take(7).collect();
-			let mut pulse = 1.0 + (if equal_ci(&prefix, "pw_1pts") { 0.2 } else { 0.3 }) * (PI * clock).sin();
-			if b.state == Bonus::FADING {
-				pulse *= 0.0f32.max(1.0 - (clock - b.taken) / 0.5);
+			let size = b.scale(if equal_ci(&prefix, "pw_1pts") { 0.2 } else { 0.3 }, clock);
+			if size < 0.01 {
+				continue;
 			}
 			glPushMatrix();
 			glTranslatef(obj.pos[0], obj.pos[1], obj.pos[2]);
 			gl_rotate(obj.rot[1] + clock * 600.0 * 360.0 / 1024.0, 0.0, 1.0, 0.0);
-			glScalef(pulse, pulse, pulse);
-			r.draw_mesh(mesh, b.tex, None);
+			gl_rotate(obj.rot[0], 1.0, 0.0, 0.0);
+			gl_rotate(obj.rot[2], 0.0, 0.0, 1.0);
+			glScalef(size, size, size);
+			r.draw_mesh_blended(mesh, b.tex, None);
 			glPopMatrix();
 		}
-		hud.flash = flash_message;
+		glDepthMask(GL_TRUE);
+		glDisable(GL_BLEND);
+		glDisable(GL_CULL_FACE);
+		glDisable(GL_FOG);
 		hud.turbo = turbo;
 		hud.damage = racers[0].damage;
-		hud.message = message.clone();
-		hud.message_time = message_time;
 		hud.time_limit = time_limit;
-		hud.flashes = flashes;
-		let position = position_of(&racers, 0);
+		let position = position_of(&racers, 0, &track);
 		hud.draw(&r, &racers[0].rules, &racers[0].car, position, field_size, if comm_on { Some(&comm) } else { None });
 		sys_gl_end_frame();
 	}
 	sound.stop();
 	if let Some(res) = result.as_deref_mut() {
+		res.tune = tune;
 		res.money = money;
 		res.turbo = turbo;
 	}
@@ -3849,10 +4453,10 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 	let rules = &racers[0].rules;
 	if let Some(res) = result.as_deref_mut() {
 		res.finished = rules.phase == RaceRules::FINISHED;
-		res.arrested = rules.phase == RaceRules::ARRESTED;
 		res.time_up = rules.phase == RaceRules::TIME_UP;
-		res.total_loss = rules.phase == RaceRules::TOTAL_LOSS;
-		res.quit = !res.finished && !res.arrested && !res.time_up && !res.total_loss;
+		// 0x44b2b4: [PLAYER] total_loss is written from 1000 damage up, however it ends.
+		res.total_loss = racers[0].damage >= 1000.0;
+		res.quit = matches!(rules.phase, RaceRules::COUNTDOWN | RaceRules::RACING);
 		res.lap_times = rules.lap_times.clone();
 		res.order.clear();
 		let distance = rules.distance().max(1) as f32;
@@ -3875,14 +4479,8 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 	}
 	print!(
 		"race: {}, position {} of {}, time {}",
-		if rules.phase == RaceRules::FINISHED {
-			"finished"
-		} else if rules.phase == RaceRules::ARRESTED {
-			"arrested"
-		} else {
-			"not finished"
-		},
-		position_of(&racers, 0),
+		if rules.phase == RaceRules::FINISHED { "finished" } else { "not finished" },
+		position_of(&racers, 0, &track),
 		field_size,
 		format_time(rules.time)
 	);
@@ -3891,4 +4489,239 @@ pub fn race_main(data_dir: &str, rcs: &Rc<NamedArchive>, opt: &RaceOptions, resu
 	}
 	println!();
 	0
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn the_tyres_slip_as_the_wheels_turn() {
+		let rolling = |speed: f32, wheels: f32| {
+			let mut car = Car { vel: [0.0, 0.0, speed], ..Default::default() };
+			car.wheel_speed = [wheels / car.spec.wheel_radius * UNITS; 2];
+			car
+		};
+		assert_eq!(slip_level(&rolling(30.0, 30.0)), 0);
+		// Wheelspin, and the wheels locked by the handbrake.
+		assert_eq!(slip_level(&rolling(2.0, 7.5)), 5);
+		assert_eq!(slip_level(&rolling(20.0, 0.0)), 10);
+		// Sideways counts half; in the air nothing does.
+		let mut car = rolling(0.0, 0.0);
+		car.vel[0] = 7.0;
+		assert_eq!(slip_level(&car), 3);
+		car.airborne = true;
+		assert_eq!(slip_level(&car), 0);
+	}
+
+	/// "The player has been corrected." (0x5a1fd4), like the rivals and the police.
+	#[test]
+	fn a_wild_spin_is_corrected_for_all_but_traffic() {
+		for (player, traffic) in [(true, false), (false, false), (false, true)] {
+			let mut rc = Racer { player, traffic, ..Default::default() };
+			rc.car.yaw_rate = 9.0;
+			assert!((0..100).all(|_| !rc.spins_wildly(0.02)));
+			rc.car.yaw_rate = -11.0;
+			assert!((0..12).all(|_| !rc.spins_wildly(0.02)));
+			assert_eq!(rc.spins_wildly(0.02), !traffic);
+			// It counts anew.
+			assert!(!rc.spins_wildly(0.02));
+		}
+	}
+
+	#[test]
+	fn a_slow_frame_counts_for_a_tenth_of_a_second_at_most() {
+		assert!((smooth_frame(&[0.02; 4]) - 0.02).abs() < 1e-6);
+		assert!((smooth_frame(&[0.06, 0.02, 0.02, 0.02]) - 0.04).abs() < 1e-6);
+		assert_eq!(smooth_frame(&[2.0, 0.02, 0.02, 0.02]), 0.1);
+	}
+
+	#[test]
+	fn a_taken_pickup_is_gone_in_a_moment() {
+		let mut b = Bonus { obj: 0, mesh: None, tex: 0, radius: 10.0, state: Bonus::WAITING, taken: 0.0 };
+		assert!((b.scale(0.3, 0.5) - 1.3).abs() < 1e-5);
+		(b.state, b.taken) = (Bonus::FADING, 0.5);
+		assert!((b.scale(0.3, 0.5 + 1.0 / 30.0) - 1.3 * 0.6).abs() < 1e-4);
+		assert!(b.scale(0.3, 0.8) < 0.02);
+	}
+
+	#[test]
+	fn each_steering_key_ramps_by_itself() {
+		let mut keys = [0.0; 2];
+		let mut steer = 0.0;
+		for _ in 0..25 {
+			steer = steer_ramp(&mut keys, false, true, 0.01);
+		}
+		assert!((steer - 0.5).abs() < 1e-4);
+		for _ in 0..100 {
+			steer = steer_ramp(&mut keys, false, true, 0.01);
+		}
+		assert_eq!(steer, 1.0);
+		for _ in 0..25 {
+			steer = steer_ramp(&mut keys, true, false, 0.01);
+		}
+		assert!(steer.abs() < 1e-4, "{steer}");
+	}
+
+	#[test]
+	fn the_pedals_climb_and_drop_at_once() {
+		let mut p = [0.0; 2];
+		let [t, b] = pedal_ramp(&mut p, true, true, 0.1);
+		assert!((t - 0.3).abs() < 1e-6 && (b - 0.32).abs() < 1e-6);
+		for _ in 0..10 {
+			pedal_ramp(&mut p, true, true, 0.1);
+		}
+		assert_eq!(p, [1.0, 1.0]);
+		assert_eq!(pedal_ramp(&mut p, false, true, 0.01), [0.0, 1.0]);
+	}
+
+	#[test]
+	fn pedals_of_a_joypad_and_a_wheel() {
+		assert_eq!(pad_pedals(1, 0.5, 0.6), (0.0, 1.0));
+		assert_eq!(pad_pedals(3, 0.75, 0.25), (0.5, 0.0));
+		assert_eq!(pad_pedals(3, 0.25, 0.75), (0.0, 0.5));
+	}
+}
+
+#[cfg(test)]
+mod hud_tests {
+	use super::*;
+
+	#[test]
+	fn times_are_cut_to_tenths() {
+		assert_eq!(format_time(0.0), "00:00:0");
+		assert_eq!(format_time(59.99), "00:59:9");
+		assert_eq!(format_time(83.25), "01:23:2");
+		assert_eq!(format_time(-1.0), "00:00:0");
+	}
+
+	#[test]
+	fn faces_fly_in_one_by_one() {
+		assert_eq!(face_flight(0, 0.0), Some(0.0));
+		assert_eq!(face_flight(0, 1.2), Some(1.0));
+		assert_eq!(face_flight(1, 1.39), None);
+		assert!((face_flight(1, 1.7).unwrap() - 0.5).abs() < 1e-3);
+		assert_eq!(face_flight(5, 9.0), Some(1.0));
+	}
+
+	#[test]
+	fn passing_names_the_racer_next_to_the_player() {
+		assert_eq!(passing(2, 2), None);
+		assert_eq!(passing(2, 3), Some((2, "passing")));
+		assert_eq!(passing(4, 2), Some((3, "passed")));
+	}
+
+	#[test]
+	fn every_opponent_has_manners() {
+		let mut ini = IniFile::default();
+		let path = find_file_ci(&crate::res::archive::test_data(), "opponent.ini");
+		if path.is_empty() || !ini.load(&path) {
+			return;
+		}
+		// As the file has them: the fourth is a NORMAL driver in the easy league too.
+		let corners = |league| [0, 1, 2, 3].map(|n| 1.0 / manners(&ini, n, league, 2).corner);
+		let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+		assert!(near(corners(0), [15.0, 15.0, 15.0, 17.0]));
+		assert!(near(corners(1), [17.0; 4]));
+		assert_eq!(manners(&ini, 1, 0, 2).target_pos, [0, -1, 0, -1, -1, 0, -1, 0, -1, -1]);
+	}
+
+	#[test]
+	fn every_car_has_an_engine_sound_and_a_mass() {
+		let dir = crate::res::archive::test_data();
+		let mut ini = IniFile::default();
+		let path = find_file_ci(&dir, "car_snd.ini");
+		if path.is_empty() || !ini.load(&path) {
+			return;
+		}
+		for league in 0..3 {
+			for i in 0..6 {
+				let mut c = CarSpec::default();
+				assert_eq!(c.load(&dir, &format!("league{league}"), i, 0, 0, 0, 0), "");
+				assert!(!ini.get(&format!("Car{}", c.r#type), "GearA").is_empty(), "{}", c.name);
+				assert_eq!(c.knock_mass, 600.0);
+			}
+		}
+		let mut truck = CarSpec::default();
+		assert_eq!(truck.load(&dir, "traffic", 3, 0, 0, 0, 0), "");
+		assert_eq!(truck.knock_mass, 6000.0);
+	}
+
+	#[test]
+	fn a_knock_off_the_middle_turns_the_cars() {
+		let at = |x: f32, z: f32, v: f32| Car { pos: [x, 0.0, z], vel: [0.0, 0.0, v], ..Default::default() };
+		let momentum = |a: &Car, b: &Car, mb: f32| a.vel[2] * a.spec.mass + b.vel[2] * mb;
+		// Straight on: no turning.
+		let (mut a, mut b) = (at(0.0, 0.0, 20.0), at(0.0, 35.0, 0.0));
+		let before = momentum(&a, &b, b.spec.mass);
+		assert!(collide(&mut a, &mut b, [false; 2]) > 19.0);
+		assert!((momentum(&a, &b, b.spec.mass) - before).abs() < 1.0);
+		assert_eq!((a.yaw_rate, b.yaw_rate), (0.0, 0.0));
+		// Off the middle: they turn, and the momentum about the origin stays.
+		let (mut a, mut b) = (at(8.0, 0.0, 20.0), at(0.0, 35.0, 0.0));
+		let spin = |c: &Car| {
+			let (x, z) = (c.pos[0] / car::UNITS, c.pos[2] / car::UNITS);
+			c.spec.mass * (z * c.vel[0] - x * c.vel[2]) + c.yaw_inertia() * c.yaw_rate
+		};
+		let (v, w) = (a.clone(), b.clone());
+		collide(&mut a, &mut b, [false; 2]);
+		// From where they are once pushed apart.
+		let (pa, pb) = (a.pos, b.pos);
+		let before = spin(&Car { pos: pa, ..v }) + spin(&Car { pos: pb, ..w });
+		assert!((spin(&a) + spin(&b) - before).abs() < 5.0, "{} {}", spin(&a) + spin(&b), before);
+		assert!(a.yaw_rate.abs() > 0.05 && b.yaw_rate.abs() > 0.05);
+		// A truck hardly moves.
+		let (mut a, mut b) = (at(0.0, 0.0, 20.0), at(0.0, 35.0, 0.0));
+		b.spec.knock_mass = 6000.0;
+		collide(&mut a, &mut b, [false, true]);
+		assert!(b.vel[2] < 3.0 && a.vel[2] < 3.0);
+	}
+
+	/// A car's floor and roof are narrower than its sides; it must still lie on all four
+	/// corners of each.
+	#[test]
+	fn a_body_lies_on_the_corners_of_its_floor_and_roof() {
+		let mut body = crate::engine::mesh::Mesh::default();
+		let rings = [(7.0, 0.0, 17.0), (9.0, 5.0, 24.0), (6.0, 14.0, 9.0)];
+		for (x, y, z) in rings {
+			for (sx, sz) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+				body.vertices.push(crate::engine::mesh::MeshVertex { x: x * sx, y, z: z * sz, ..Default::default() });
+			}
+		}
+		let points = CarModel { body: Some(body.into()), ..Default::default() }.corners();
+		for (_, y, _) in rings {
+			assert_eq!(points.iter().filter(|p| p[1] == y).count(), 4, "{y}: {points:?}");
+		}
+	}
+
+	#[test]
+	fn a_knock_tilts_the_bodies() {
+		let at = |x: f32, z: f32, v: [f32; 3]| {
+			let mut c = Car { pos: [x, 0.0, z], vel: v, suspension: Some(Suspension::default()), ..Default::default() };
+			c.spec.hull = Some(([-8.0, 0.0, -20.0], [8.0, 12.0, 20.0]));
+			c.spec.mass_centre = [0.0, -11.0, 0.0];
+			c.spec.bumpers = Some([6.0; 4]);
+			c
+		};
+		// Struck from the left: its left side comes up. The one that struck leans the other way.
+		let (mut a, mut b) = (at(0.0, 0.0, [5.0, 0.0, 0.0]), at(21.0, 0.0, [0.0; 3]));
+		collide(&mut a, &mut b, [false; 2]);
+		let (sa, sb) = (a.suspension.unwrap(), b.suspension.unwrap());
+		assert!(sb.roll_rate > 0.5 && sa.roll_rate < -0.5, "{} {}", sa.roll_rate, sb.roll_rate);
+		assert!(sb.pitch_rate.abs() < 0.01);
+		// They part where they touch; no energy is made.
+		assert!(b.speed_at([-1.0, 1.3])[0] >= a.speed_at([1.0, 1.3])[0] - 0.001);
+		assert!((a.vel[0] + b.vel[0] - 5.0).abs() < 0.01 && a.vel[0] > b.vel[0]);
+		// From behind: the nose goes down.
+		let (mut a, mut b) = (at(0.0, 0.0, [0.0, 0.0, 5.0]), at(0.0, 48.0, [0.0; 3]));
+		collide(&mut a, &mut b, [false; 2]);
+		assert!(b.suspension.unwrap().pitch_rate < -0.1 && b.suspension.unwrap().roll_rate.abs() < 0.01);
+	}
+
+	#[test]
+	fn overlay_units() {
+		let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1;
+		assert!(near(element_at(-1.0, 1.0), (0.0, 0.0)));
+		assert!(near(element_at(-0.4, 0.5), (193.9, 121.2)));
+	}
 }

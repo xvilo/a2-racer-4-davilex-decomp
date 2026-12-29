@@ -24,6 +24,10 @@ pub const KEY_UP: i32 = 0x100;
 pub const KEY_DOWN: i32 = 0x101;
 pub const KEY_LEFT: i32 = 0x102;
 pub const KEY_RIGHT: i32 = 0x103;
+pub const KEY_PAGE_UP: i32 = 0x104;
+pub const KEY_PAGE_DOWN: i32 = 0x105;
+pub const KEY_END: i32 = 0x106;
+pub const KEY_HOME: i32 = 0x107;
 
 #[derive(Default, Clone)]
 pub struct SysInput {
@@ -78,7 +82,8 @@ pub type SysScreenshotFn = fn(&str);
 
 #[cfg(target_os = "emscripten")]
 unsafe extern "C" {
-	fn emscripten_sleep(ms: u32);
+	fn a2_wait_frame();
+	fn emscripten_get_canvas_element_size(target: *const std::ffi::c_char, width: *mut i32, height: *mut i32) -> i32;
 }
 
 /// Events SDL makes from touches, and the script's clicks.
@@ -102,6 +107,7 @@ struct State {
 	script_lines: Vec<String>,
 	script_pos: usize,
 	script_resume: u32,
+	script_text: String,
 	screenshot_fn: Option<SysScreenshotFn>,
 	/// held for keyispressed
 	fake_key: u32,
@@ -111,7 +117,6 @@ struct State {
 	held_until: [u32; 4],
 	pad: *mut SDL_GameController,
 	stick: *mut SDL_Joystick,
-	web_last: u32,
 }
 
 thread_local! {
@@ -129,6 +134,7 @@ thread_local! {
 		script_lines: Vec::new(),
 		script_pos: 0,
 		script_resume: 0,
+		script_text: String::new(),
 		screenshot_fn: None,
 		fake_key: SCANCODE_UNKNOWN,
 		fake_key_until: 0,
@@ -137,7 +143,6 @@ thread_local! {
 		held_until: [0; 4],
 		pad: ptr::null_mut(),
 		stick: ptr::null_mut(),
-		web_last: 0,
 	}) };
 }
 
@@ -155,16 +160,15 @@ fn ticks() -> u32 {
 	unsafe { SDL_GetTicks() }
 }
 
-/// In the browser the game's loops hand control back after each frame (Asyncify), at
-/// most 60 a second, so that the page can draw and the events come in.
+/// In the browser the game's loops hand control back after each frame (Asyncify),
+/// waiting for the next animation frame so the picture is paced by the display's vsync
+/// instead of a drifting setTimeout.
 fn web_yield(s: &mut State) {
 	#[cfg(target_os = "emscripten")]
 	{
-		let now = ticks();
-		let due = s.web_last.wrapping_add(16);
+		let _ = s;
 		// SAFETY: Asyncify unwinds and rewinds the stack around this call.
-		unsafe { emscripten_sleep(if now < due && due - now <= 16 { due - now } else { 0 }) };
-		s.web_last = ticks();
+		unsafe { a2_wait_frame() };
 	}
 	#[cfg(not(target_os = "emscripten"))]
 	let _ = s;
@@ -178,7 +182,8 @@ pub fn sys_set_screenshot(f: SysScreenshotFn) {
 //   wait <ms>         pause the script
 //   hold <name> <ms>  hold a key down for a while (for keyispressed)
 //   key <name>        press and release a key (enter, escape, up, down, left, right,
-//                     tab, space, backspace, f1..f12, or a letter/digit)
+//                     tab, space, backspace, pageup, pagedown, end, home, f1..f12,
+//                     or a letter/digit)
 //   text <string>     type text
 //   click <x> <y>     left click at an 800x600 position
 //   shot <file.png>   save the screen
@@ -209,6 +214,10 @@ fn key_by_name(n: &str) -> SDL_Keycode {
 		("tab", SDLK_TAB),
 		("space", SDLK_SPACE),
 		("backspace", SDLK_BACKSPACE),
+		("pageup", SDLK_PAGEUP),
+		("pagedown", SDLK_PAGEDOWN),
+		("end", SDLK_END),
+		("home", SDLK_HOME),
 	];
 	if let Some((_, k)) = keys.iter().find(|(name, _)| *name == n) {
 		return *k as SDL_Keycode;
@@ -268,14 +277,8 @@ fn run_script(s: &mut State) -> Option<(SysScreenshotFn, String)> {
 			s.script_resume = ticks() + 50;
 			break;
 		} else if let Some(text) = cmd.strip_prefix("text ") {
-			// SAFETY: filling a zeroed text event (NUL-terminated, within its 32 bytes).
-			unsafe {
-				e.type_ = SDL_EventType::SDL_TEXTINPUT as u32;
-				for (i, b) in text.bytes().take(31).enumerate() {
-					e.text.text[i] = b as libc_char;
-				}
-				SDL_PushEvent(&mut e);
-			}
+			// Not as an SDL event: sdl2-compat crashes on a pushed SDL_TEXTINPUT.
+			s.script_text.push_str(text);
 		} else if let Some(rest) = cmd.strip_prefix("click ") {
 			let mut it = rest.split_whitespace().map(crate::xvga::inifile::atoi);
 			let x = it.next().unwrap_or(0);
@@ -312,9 +315,6 @@ fn run_script(s: &mut State) -> Option<(SysScreenshotFn, String)> {
 	}
 	None
 }
-
-#[allow(non_camel_case_types)]
-type libc_char = std::ffi::c_char;
 
 pub fn sys_init(title: &str, opt: &SysOptions) -> bool {
 	with(|s| {
@@ -365,7 +365,8 @@ pub fn sys_init(title: &str, opt: &SysOptions) -> bool {
 			}
 			SDL_StopTextInput(); // only while an edit box is open
 			if !s.gl_context.is_null() {
-				SDL_GL_SetSwapInterval(1);
+				// Testing: A2_FAST doesn't wait for the screen (see the race).
+				SDL_GL_SetSwapInterval(if std::env::var_os("A2_FAST").is_some() { 0 } else { 1 });
 				let mut depth = 0;
 				SDL_GL_GetAttribute(SDL_GL_DEPTH_SIZE, &mut depth);
 				if depth < 16 {
@@ -459,6 +460,8 @@ fn map_mouse(s: &State, x: &mut i32, y: &mut i32) {
 	if s.gl_context.is_null() {
 		return; // SDL_RenderSetLogicalSize already did it
 	}
+	// SDL mouse events are in window (CSS) pixels, even in the browser where the
+	// drawing buffer is capped smaller (drawable_size); map from the window size.
 	let (mut w, mut h) = (0, 0);
 	// SAFETY: the window exists while there is a GL context.
 	unsafe { SDL_GetWindowSize(s.window, &mut w, &mut h) };
@@ -468,6 +471,19 @@ fn map_mouse(s: &State, x: &mut i32, y: &mut i32) {
 }
 
 fn drawable_size(s: &State) -> (i32, i32) {
+	// The page caps the canvas backing store at 800x600 (see capCanvas in web/index.html);
+	// SDL's own notion of the window size is the CSS size, which would letterbox against
+	// a larger viewport than the buffer and crop the picture. Ask the canvas itself.
+	#[cfg(target_os = "emscripten")]
+	{
+		let target = CString::new("#canvas").unwrap_or_default();
+		let (mut w, mut h) = (0, 0);
+		// SAFETY: "#canvas" is the game's canvas; w/h are valid out-pointers.
+		let r = unsafe { emscripten_get_canvas_element_size(target.as_ptr(), &mut w, &mut h) };
+		if r == 0 && w > 0 && h > 0 {
+			return (w, h);
+		}
+	}
 	let (mut w, mut h) = (0, 0);
 	// SAFETY: the window exists while there is a GL context.
 	unsafe { SDL_GL_GetDrawableSize(s.window, &mut w, &mut h) };
@@ -488,6 +504,7 @@ pub fn sys_present(rgba: &[u32]) {
 				SDL_RenderCopy(s.renderer, s.texture, ptr::null(), ptr::null());
 				SDL_RenderPresent(s.renderer);
 			}
+			web_yield(s);
 			return;
 		}
 		let (w, h) = drawable_size(s);
@@ -595,6 +612,10 @@ fn map_key(k: SDL_Keycode) -> i32 {
 		k if k == SDLK_DOWN as i32 => KEY_DOWN,
 		k if k == SDLK_LEFT as i32 => KEY_LEFT,
 		k if k == SDLK_RIGHT as i32 => KEY_RIGHT,
+		k if k == SDLK_PAGEUP as i32 => KEY_PAGE_UP,
+		k if k == SDLK_PAGEDOWN as i32 => KEY_PAGE_DOWN,
+		k if k == SDLK_END as i32 => KEY_END,
+		k if k == SDLK_HOME as i32 => KEY_HOME,
 		k if k > 0 && k < 128 => k,
 		_ => KEY_NONE,
 	}
@@ -614,6 +635,7 @@ pub fn sys_poll(input: &mut SysInput) {
 		f(&path);
 	}
 	with(|s| {
+		input.text.push_str(&std::mem::take(&mut s.script_text));
 		let mut e = zeroed_event();
 		// SAFETY: reading the union member that matches the event's type.
 		unsafe {
@@ -844,11 +866,14 @@ pub fn sys_ticks() -> u32 {
 }
 
 pub fn sys_sleep(ms: u32) {
-	// SAFETY: plain SDL / Emscripten calls.
+	// In the browser, wait for the next animation frame instead of a timer sleep; the
+	// callers that draw already yield through sys_present, so the menu skips its sleep.
 	#[cfg(target_os = "emscripten")]
-	unsafe {
-		emscripten_sleep(ms)
-	};
+	{
+		let _ = ms;
+		// SAFETY: Asyncify unwinds and rewinds the stack around this call.
+		unsafe { a2_wait_frame() };
+	}
 	#[cfg(not(target_os = "emscripten"))]
 	unsafe {
 		SDL_Delay(ms)

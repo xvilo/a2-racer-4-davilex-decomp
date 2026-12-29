@@ -3,11 +3,13 @@
 //! tyres' skid marks. Positions are game units (decimetres), speeds game units/s. Each
 //! can be turned off as game.ini [GFX OPTIONS] particles, clouds, skidmarks say.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::engine::mesh::Mesh;
+use crate::engine::mesh::{Mesh, MeshVertex};
 use crate::engine::render::{Renderer, gl_rotate};
 use crate::platform::gl::*;
+use crate::res::image::rgba;
 
 #[derive(Clone, Copy, Default)]
 struct Spark {
@@ -22,7 +24,6 @@ struct Bit {
 	p: [f32; 3],
 	v: [f32; 3],
 	rot: [f32; 3],
-	spin: f32,
 	age: f32,
 	life: f32,
 	ground: f32,
@@ -40,21 +41,16 @@ struct Puff {
 	damage: bool,
 }
 
-#[derive(Clone)]
+/// One of gfx_skid's 20: a strip for either wheel.
+#[derive(Clone, Default)]
 struct Mark {
-	id: i32,
-	open: bool,
 	born: f32,
-	alpha: i32,
-	/// x, y, z each
-	left: Vec<f32>,
-	right: Vec<f32>,
-}
-
-impl Default for Mark {
-	fn default() -> Self {
-		Mark { id: -1, open: false, born: 0.0, alpha: 200, left: Vec::new(), right: Vec::new() }
-	}
+	/// the last point's
+	last: f32,
+	/// per point, both strips' (FUN_00444a60)
+	alpha: Vec<i32>,
+	/// by wheel: a point's left and right edge
+	strips: [Vec<[[f32; 3]; 2]>; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -79,6 +75,8 @@ pub struct Effects {
 	pub clouds: bool,
 	pub skidmarks: bool,
 	pub fade_skidmarks: bool,
+	/// the player's along its own way, m/s: it stretches the sprays
+	pub player_speed: f32,
 	/// s_sfx.pcx: sparks, tyre smoke, skid marks, bits
 	pub sfx_tex: u32,
 	/// L1RACER3.PCX: a wrecked car's smoke
@@ -91,9 +89,13 @@ pub struct Effects {
 	bit_list: Vec<Bit>,
 	puffs: Vec<Puff>,
 	marks: Vec<Mark>,
+	/// the last one is still being drawn
+	skidding: bool,
 	pieces: Vec<Piece>,
 	/// the sprays' fractions of a piece
 	owed: [f32; Effects::SCENERY_KINDS as usize],
+	/// Reused expanded-vertex scratch for the batched marks/smoke/pieces draws.
+	verts: RefCell<Vec<MeshVertex>>,
 	rnd: u32,
 }
 
@@ -112,8 +114,11 @@ impl Default for Effects {
 			bit_list: Vec::new(),
 			puffs: Vec::new(),
 			marks: Vec::new(),
+			skidding: false,
+			player_speed: 0.0,
 			pieces: Vec::new(),
 			owed: [0.0; Effects::SCENERY_KINDS as usize],
+			verts: RefCell::new(Vec::new()),
 			rnd: 12345,
 		}
 	}
@@ -122,6 +127,15 @@ impl Default for Effects {
 fn random(rnd: &mut u32, lo: f32, hi: f32) -> f32 {
 	*rnd = rnd.wrapping_mul(1103515245).wrapping_add(12345);
 	lo + (hi - lo) * ((*rnd >> 16) & 0x7fff) as f32 / 32767.0
+}
+
+/// 0x45a680, 0x461a20: a spray's piece, stretched along the way by the car's speed.
+fn spray_scale(rnd: &mut u32, kind: i32, speed: f32, scale: &mut [f32; 3]) {
+	let water = kind == Effects::WATER;
+	let x = if water { (0.03, 0.05) } else { (0.02, 0.04) };
+	let z = if water { (0.14, 0.18) } else { (0.25, 0.29) };
+	scale[0] = 0.1f32.max(random(rnd, x.0, x.1) * speed);
+	scale[2] = 0.1f32.max(random(rnd, z.0, z.1) * speed);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -136,7 +150,7 @@ enum Landing {
 /// Per system, from the constructors and the particles' updates. A burst has base - 307.69
 /// dt pieces; each starts at rand(-spread, spread) across the ground, flies out at that
 /// offset times out and rand(up) upwards, lives rand(life) seconds, falls with gravity and
-/// tumbles rand(tumble) radians a frame. The emitter itself moves off at 11 game units/s,
+/// tumbles rand(tumble) radians a frame. The emitter itself moves off at carry game units/s,
 /// slowing by carry_stop a second (MAIL: x 0.99 a frame).
 struct SceneryKind {
 	base: i32,
@@ -150,28 +164,46 @@ struct SceneryKind {
 	tumble_lo: f32,
 	tumble_hi: f32,
 	landing: Landing,
+	carry: f32,
 	carry_stop: f32,
 }
 
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments)]
 const fn sk(base: i32, spread: f32, out: f32, up_lo: f32, up_hi: f32, life_lo: f32, life_hi: f32, gravity: f32,
-	tumble_lo: f32, tumble_hi: f32, landing: Landing, carry_stop: f32) -> SceneryKind {
-	SceneryKind { base, spread, out, up_lo, up_hi, life_lo, life_hi, gravity, tumble_lo, tumble_hi, landing, carry_stop }
+	tumble_lo: f32, tumble_hi: f32, landing: Landing, carry: f32, carry_stop: f32) -> SceneryKind {
+	SceneryKind { base, spread, out, up_lo, up_hi, life_lo, life_hi, gravity, tumble_lo, tumble_hi, landing, carry, carry_stop }
 }
 
 #[rustfmt::skip]
 const SCENERY_KINDS: [SceneryKind; Effects::SCENERY_KINDS as usize] = [
-	sk(40, 5.0, 2.0, 7.5, 10.0, 4.0, 8.0, 9.81, -0.1, 0.5, Landing::Settle, 100.0), // 0x45bfe0
-	sk(35, 20.0, 4.0, 20.0, 30.0, 4.0, 8.0, 0.0, 0.0, 0.0, Landing::Fly, 0.0), // 0x458f50
-	sk(40, 5.0, 1.0, 20.0, 30.0, 4.0, 8.0, 20.0, -0.05, 0.25, Landing::Settle, -1.0), // 0x45c9c0
-	sk(35, 5.0, 1.0, 70.0, 100.0, 4.0, 8.0, 150.0, -0.05, 0.25, Landing::Bounce, 50.0), // 0x460bb0
-	sk(35, 5.0, 4.0, 20.0, 30.0, 4.0, 8.0, 9.81, -0.05, 0.25, Landing::Settle, 150.0), // 0x45ef00
-	sk(15, 0.7, 0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, Landing::Spray, 50.0), // 0x45a1d0
-	sk(15, 2.7, 4.0, 0.0, 0.0, 2.0, 8.0, 150.0, -0.05, 0.25, Landing::Bounce, 150.0), // 0x45a9f0
-	sk(20, 0.7, 0.0, 1.0, 2.0, 1.0, 2.0, 0.0, 0.0, 0.0, Landing::Spray, 50.0), // 0x461570
-	sk(25, 3.7, 1.8, 10.0, 25.0, 0.5, 1.5, 150.0, 0.0, 0.0, Landing::Vanish, 50.0), // 0x461dc0
+	sk(40, 5.0, 2.0, 5.0, 10.0, 4.0, 8.0, 9.81, -0.1, 0.5, Landing::Settle, 11.0, 100.0), // 0x45bfe0
+	sk(35, 20.0, 4.0, 20.0, 30.0, 4.0, 8.0, 0.0, 0.0, 0.0, Landing::Fly, 11.0, 0.0), // 0x458f50
+	sk(40, 5.0, 1.0, 20.0, 30.0, 4.0, 8.0, 20.0, -0.05, 0.25, Landing::Settle, 1.0, -1.0), // 0x45c9c0
+	sk(35, 5.0, 1.0, 70.0, 100.0, 4.0, 8.0, 150.0, -0.05, 0.25, Landing::Bounce, 6.0, 50.0), // 0x460bb0
+	sk(35, 5.0, 4.0, 20.0, 30.0, 4.0, 8.0, 9.81, -0.05, 0.25, Landing::Settle, 11.0, 150.0), // 0x45ef00
+	sk(15, 0.7, 0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, Landing::Spray, 6.0, 50.0), // 0x45a1d0
+	sk(15, 2.7, 4.0, 0.0, 0.0, 2.0, 8.0, 150.0, -0.05, 0.25, Landing::Bounce, 11.0, 150.0), // 0x45a9f0
+	sk(20, 0.7, 0.0, 1.0, 2.0, 1.0, 2.0, 0.0, 0.0, 0.0, Landing::Spray, 6.0, 50.0), // 0x461570
+	sk(25, 3.7, 1.8, 10.0, 25.0, 0.5, 1.5, 150.0, 0.0, 0.0, Landing::Vanish, 6.0, 50.0), // 0x461dc0
 ];
+
+fn col4(c: (f32, f32, f32, f32)) -> u32 {
+	let b = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+	rgba(b(c.0), b(c.1), b(c.2), b(c.3))
+}
+
+/// FUN_00446730, FUN_0043d8f0: the middle's alpha starts at 0x80 and goes down a whole
+/// number each frame, 0x80 / the life in frames but at least 1: a wreck's puff is gone
+/// after 128 of its 180 frames.
+fn puff_alpha(f: &Puff) -> f32 {
+	let step = (128.0 / (f.life * 30.0)).floor().max(1.0);
+	(128.0 - step * f.age * 30.0).max(0.0) / 255.0
+}
+
+fn push_vert(verts: &mut Vec<MeshVertex>, p: [f32; 3], uv: [f32; 2], colour: u32) {
+	verts.push(MeshVertex { x: p[0], y: p[1], z: p[2], u: uv[0], v: uv[1], colour, ..Default::default() });
+}
 
 impl Effects {
 	/// The scenery's particles (Par_Leafs, Par_Birds, Par_Mail, Par_Trash, Par_Paper,
@@ -188,6 +220,14 @@ impl Effects {
 	pub const WATER: i32 = 7;
 	pub const WATER_DROPS: i32 = 8;
 	pub const SCENERY_KINDS: i32 = 9;
+	/// The most scenery pieces alive at once (the mud/water sprays fill this quickly).
+	const MAX_PIECES: usize = 2000;
+	const MAX_PUFFS: usize = 70;
+	const MAX_MARKS: usize = 20;
+	/// a strip's points (FUN_00444d20: 98 vertices)
+	const MAX_MARK_POINTS: usize = 49;
+	/// The marks' life, s.
+	const MARK_LIFE: f32 = 20.0;
 
 	fn random(&mut self, lo: f32, hi: f32) -> f32 {
 		random(&mut self.rnd, lo, hi)
@@ -239,10 +279,6 @@ impl Effects {
 			b.v[0] = a.sin() * sp * 4.0;
 			b.v[1] = 20.0 + self.random(0.0, 20.0);
 			b.v[2] = a.cos() * sp * 4.0;
-			b.rot[0] = self.random(0.0, 360.0);
-			b.rot[1] = self.random(0.0, 360.0);
-			b.rot[2] = self.random(0.0, 360.0);
-			b.spin = self.random(0.0, 10.0) * 36.0;
 			b.age = 0.0;
 			b.life = self.random(0.5, 1.0);
 			b.ground = ground_y;
@@ -257,14 +293,15 @@ impl Effects {
 		if !self.clouds {
 			return;
 		}
-		if self.puffs.len() >= 140 {
-			self.puffs.remove(0);
+		// gfx_wolk.cpp and gfx_bwlk.cpp have 70 each (0x46); with none free nothing comes.
+		if self.puffs.iter().filter(|f| f.damage == damage).count() >= Effects::MAX_PUFFS {
+			return;
 		}
 		let mut f = Puff::default();
 		f.p = *p;
-		// The car's speed in m/s, and a little up (15 dt).
+		// The car's speed in m/s, and a little up.
 		f.v[0] = vel[0];
-		f.v[1] = 15.0 / 60.0;
+		f.v[1] = 15.0 / 30.0; // 15 dt
 		f.v[2] = vel[2];
 		f.age = 0.0;
 		f.life = if damage { 6.0 } else { 4.0 };
@@ -274,49 +311,38 @@ impl Effects {
 		self.puffs.push(f);
 	}
 
-	/// A wheel's skid mark: extended while level (0..10) is over 3, started anew after it
-	/// was below 4. id picks the mark (two per car).
-	pub fn skid(&mut self, id: i32, p: &[f32; 3], across: &[f32; 3], level: i32, time: f32) {
+	/// The player's skid mark (gfx_skid.cpp, FUN_00444de0) under two wheels at `wheels`:
+	/// drawn on while level (0..10) is over 3, 2 to either side of the way the car goes (vel);
+	/// a new one after the level was below 4, if one of the 20 is free. A full one ends there.
+	pub fn skid(&mut self, wheels: &[[f32; 3]; 2], vel: &[f32; 3], level: i32, time: f32) {
 		if !self.skidmarks {
 			return;
 		}
-		let mut m: Option<usize> = None;
-		for (i, k) in self.marks.iter().enumerate() {
-			if k.id == id && k.open {
-				m = Some(i);
-			}
-		}
 		if level <= 3 {
-			if let Some(i) = m {
-				self.marks[i].open = false;
-			}
+			self.skidding = false;
 			return;
 		}
-		if let Some(i) = m
-			&& self.marks[i].left.len() >= 49 * 3
-		{
-			self.marks[i].open = false;
-			m = None;
-		}
-		let i = match m {
-			Some(i) => i,
-			None => {
-				if self.marks.len() >= 20 {
-					self.marks.remove(0);
-				}
-				self.marks.push(Mark::default());
-				let k = self.marks.last_mut().unwrap();
-				k.id = id;
-				k.open = true;
-				k.born = time;
-				k.alpha = (200 - 16 * (level - 4)).clamp(0, 255);
-				self.marks.len() - 1
+		if !self.skidding {
+			if self.marks.len() >= Effects::MAX_MARKS {
+				return;
 			}
-		};
-		let m = &mut self.marks[i];
-		for a in 0..3 {
-			m.left.push(p[a] - across[a] * 2.0);
-			m.right.push(p[a] + across[a] * 2.0);
+			self.marks.push(Mark { born: time, last: time - 1.0, ..Default::default() });
+			self.skidding = true;
+		}
+		let Some(m) = self.marks.last_mut() else { return };
+		// A point a frame, at the original's 30 frames a second.
+		if m.alpha.len() >= Effects::MAX_MARK_POINTS || time - m.last < 1.0 / 30.0 - 0.001 {
+			return;
+		}
+		let v = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
+		if v <= 0.0 {
+			return;
+		}
+		m.last = time;
+		m.alpha.push((200 - 16 * (level - 4)).clamp(0, 255));
+		let (x, z) = (vel[2] / v * 2.0, -vel[0] / v * 2.0);
+		for (strip, p) in m.strips.iter_mut().zip(wheels) {
+			strip.push([[p[0] - x, p[1], p[2] - z], [p[0] + x, p[1], p[2] + z]]);
 		}
 	}
 
@@ -340,10 +366,11 @@ impl Effects {
 		} else {
 			n = 0.max((k.base as f32 - dt.min(0.1) * 307.69) as i32);
 		}
+		if n > 0 && self.pieces.len() + n as usize > Effects::MAX_PIECES {
+			let drop = (self.pieces.len() + n as usize - Effects::MAX_PIECES).min(self.pieces.len());
+			self.pieces.drain(0..drop);
+		}
 		for _ in 0..n {
-			if self.pieces.len() >= 4000 {
-				self.pieces.remove(0);
-			}
 			let mut q = Piece { kind, ..Default::default() };
 			let ox = self.random(-k.spread, k.spread);
 			let oz = self.random(-k.spread, k.spread);
@@ -362,20 +389,15 @@ impl Effects {
 				q.v[1] = 0.0;
 			}
 			for a in 0..3 {
-				q.carry[a] = dir[a] * 11.0;
-				q.rot[a] = self.random(0.0, 6.2832);
+				q.carry[a] = dir[a] * k.carry;
 				q.scale[a] = 1.0;
 			}
+			if kind == Effects::BIRDS {
+				q.carry[1] = 5.0; // 0x458e20
+			}
 			if k.landing == Landing::Spray {
-				// 0x45a680: stretched along the way by the car's speed, each frame anew.
-				q.rot[0] = 0.0;
-				q.rot[2] = 0.0;
 				q.rot[1] = dir[0].atan2(dir[2]);
-				let water = kind == Effects::WATER;
-				q.scale[0] =
-					0.1f32.max(self.random(if water { 0.03 } else { 0.02 }, if water { 0.05 } else { 0.04 }) * speed);
-				q.scale[2] =
-					0.1f32.max(self.random(if water { 0.14 } else { 0.25 }, if water { 0.18 } else { 0.29 }) * speed);
+				spray_scale(&mut self.rnd, kind, speed, &mut q.scale);
 			}
 			q.age = 0.0;
 			q.life = self.random(k.life_lo, k.life_hi);
@@ -424,24 +446,26 @@ impl Effects {
 					q.flap = 0.0;
 				}
 			}
-			if q.settled || k.landing == Landing::Spray {
+			if k.landing == Landing::Spray {
+				spray_scale(rnd, q.kind, self.player_speed, &mut q.scale); // each frame anew
+				continue;
+			}
+			if q.settled {
 				continue;
 			}
 			q.v[1] -= k.gravity * dt;
 			for a in 0..3 {
 				q.p[a] += q.v[a] * dt;
 			}
-			if k.landing != Landing::Fly && q.p[1] <= q.ground + 0.11 && q.v[1] <= 0.0 {
+			if k.landing != Landing::Fly && q.p[1] <= q.ground + 0.11 {
 				if k.landing == Landing::Vanish {
 					q.age = q.life;
 					continue;
 				}
 				// 0x461150: a bounce while still falling fast, then it lies flat.
-				if k.landing == Landing::Bounce && q.v[1] < -3.0 {
+				if k.landing == Landing::Bounce && q.v[1].abs() >= 3.0 {
 					q.p[1] = q.ground + 0.12;
 					q.v[1] *= -random(rnd, 0.5, 0.9);
-					q.v[0] *= 0.5;
-					q.v[2] *= 0.5;
 				} else {
 					q.p[1] = q.ground + 0.1;
 					q.rot[0] = 0.0;
@@ -475,13 +499,18 @@ impl Effects {
 				b.p[1] = b.ground;
 				b.v[1] *= -0.8;
 			}
-			b.rot[0] += b.spin * dt;
-			b.rot[2] += b.spin * dt * 0.7;
+			// FUN_00459c50: rand() % 10 radians a second about each axis, anew each frame.
+			for r in &mut b.rot {
+				*r += random(rnd, 0.0, 10.0).floor().min(9.0) * dt * 57.2958;
+			}
 			b.age += dt;
 		}
 		self.bit_list.retain(|b| !(b.age >= b.life));
 		// The puffs drift (p += v dt 10: m/s to game units) and stop soon (v *= min(0.99,
 		// 15 dt) a frame, 20 dt for a wreck's), growing where they are.
+		if dt > 0.1 {
+			self.puffs.clear(); // below 10 frames a second (gfx_wolk.cpp, gfx_bwlk.cpp)
+		}
 		for f in &mut self.puffs {
 			for a in 0..3 {
 				f.p[a] += f.v[a] * dt * 10.0;
@@ -493,9 +522,12 @@ impl Effects {
 			f.size += f.grow / f.life * dt;
 			f.age += dt;
 		}
-		self.puffs.retain(|f| !(f.age >= f.life));
-		// Skid marks last about 20 s.
-		self.marks.retain(|m| !(!m.open && time - m.born > 20.0));
+		self.puffs.retain(|f| !(f.age >= f.life) && !(f.damage && puff_alpha(f) <= 0.0));
+		// FUN_004450e0: a mark goes at the end of its life, even while it is being drawn.
+		if self.marks.last().is_some_and(|m| time - m.born > Effects::MARK_LIFE) {
+			self.skidding = false;
+		}
+		self.marks.retain(|m| time - m.born <= Effects::MARK_LIFE);
 	}
 
 	/// cam_right / cam_up: the view's axes, for the smoke facing the camera.
@@ -506,44 +538,58 @@ impl Effects {
 		glEnable(GL_BLEND);
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE as GLint);
 
-		// Skid marks: darker the harder the slide (the original blends them inverted).
+		// Skid marks: darker the harder the slide (the original blends them inverted). All
+		// strips go into one glBegin so the browser's GL emulation issues one draw call.
 		r.bind(self.sfx_tex);
 		glDisable(GL_ALPHA_TEST); // bind's colour-key test would drop the see-through
 		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-		for m in &self.marks {
-			let fade = if self.fade_skidmarks { (1.0 - (time - m.born) / 20.0).clamp(0.0, 1.0) } else { 1.0 };
-			let a = (1.0 - m.alpha as f32 / 255.0) * fade;
-			glColor4f(0.25, 0.25, 0.25, a);
-			glBegin(GL_TRIANGLE_STRIP);
-			let mut i = 0;
-			while i + 2 < m.left.len() {
-				glTexCoord2f(0.453125, 0.15625);
-				glVertex3f(m.left[i], m.left[i + 1] + 0.3, m.left[i + 2]);
-				glTexCoord2f(0.539063, 0.15625);
-				glVertex3f(m.right[i], m.right[i + 1] + 0.3, m.right[i + 2]);
-				i += 3;
+		if !self.marks.is_empty() {
+			let mut verts = self.verts.borrow_mut();
+			verts.clear();
+			for m in &self.marks {
+				let fade = if self.fade_skidmarks {
+					(1.0 - (time - m.born) / Effects::MARK_LIFE).clamp(0.0, 1.0)
+				} else {
+					1.0
+				};
+				let colour = |j: usize| col4((0.25, 0.25, 0.25, (1.0 - m.alpha[j] as f32 / 255.0) * fade));
+				for strip in &m.strips {
+					for j in 1..strip.len() {
+						let (c0, c1) = (colour(j - 1), colour(j));
+						let lift = |p: [f32; 3]| [p[0], p[1] + 0.3, p[2]];
+						let ([l0, r0], [l1, r1]) = (strip[j - 1].map(lift), strip[j].map(lift));
+						push_vert(&mut verts, l0, [0.453125, 0.15625], c0);
+						push_vert(&mut verts, r0, [0.539063, 0.15625], c0);
+						push_vert(&mut verts, l1, [0.453125, 0.15625], c1);
+						push_vert(&mut verts, r0, [0.539063, 0.15625], c0);
+						push_vert(&mut verts, l1, [0.453125, 0.15625], c1);
+						push_vert(&mut verts, r1, [0.539063, 0.15625], c1);
+					}
+				}
 			}
-			glEnd();
+			r.draw_vertices(&verts, None);
 		}
 
 		// Sparks: a red and yellow head with a dark tail fading out.
-		glDisable(GL_TEXTURE_2D);
-		glBegin(GL_TRIANGLES);
-		for s in &self.spark_list {
-			let a = if s.age < s.life / 2.0 { 1.0 } else { 1.0 - (s.age - s.life / 2.0) / (s.life / 2.0) };
-			glColor4f(1.0, 0.0, 0.0, 1.0);
-			glVertex3f(s.p[0], s.p[1], s.p[2]);
-			glColor4f(1.0, 1.0, 0.0, 1.0);
-			glVertex3f(s.p[0] + 0.5, s.p[1], s.p[2]);
-			glColor4f(0.0, 0.0, 0.0, a);
-			glVertex3f(s.p[0] - s.v[0] * 0.025, s.p[1] - s.v[1] * 0.025 + 0.25, s.p[2] - s.v[2] * 0.025);
+		if !self.spark_list.is_empty() {
+			glDisable(GL_TEXTURE_2D);
+			glBegin(GL_TRIANGLES);
+			for s in &self.spark_list {
+				let a = if s.age < s.life / 2.0 { 1.0 } else { 1.0 - (s.age - s.life / 2.0) / (s.life / 2.0) };
+				glColor4f(1.0, 0.0, 0.0, 1.0);
+				glVertex3f(s.p[0], s.p[1], s.p[2]);
+				glColor4f(1.0, 1.0, 0.0, 1.0);
+				glVertex3f(s.p[0] + 0.5, s.p[1], s.p[2]);
+				glColor4f(0.0, 0.0, 0.0, a);
+				glVertex3f(s.p[0] - s.v[0] * 0.025, s.p[1] - s.v[1] * 0.025 + 0.25, s.p[2] - s.v[2] * 0.025);
+			}
+			glEnd();
+			glEnable(GL_TEXTURE_2D);
 		}
-		glEnd();
-		glEnable(GL_TEXTURE_2D);
 
 		// Smoke: puffs facing the camera, a bright middle fading out to the edges; tyre smoke
-		// adds light (SRCALPHA, ONE), a wreck's covers. Farthest first would be right; the
-		// port draws them in the order made.
+		// adds light (SRCALPHA, ONE), a wreck's covers. Each pass is one triangle list so the
+		// many puffs cost two draw calls instead of one per puff.
 		for pass in 0..2 {
 			let damage = pass == 1;
 			r.bind(if damage { self.smoke_tex } else { self.sfx_tex });
@@ -554,67 +600,269 @@ impl Effects {
 			let v0 = if damage { 0.1465 } else { 0.008 };
 			let v1 = if damage { 0.2344 } else { 0.3268 };
 			let mid: [f32; 2] = [if damage { 0.5449 } else { 0.1997 }, if damage { 0.1904 } else { 0.1634 }];
-			for f in &self.puffs {
-				if f.damage != damage {
-					continue;
-				}
-				let fade = 1.0 - f.age / f.life;
-				let h = f.size / 2.0;
-				let mut corner = [[0.0f32; 3]; 4];
-				let sx: [f32; 4] = [-1.0, -1.0, 1.0, 1.0];
-				let sy: [f32; 4] = [-1.0, 1.0, 1.0, -1.0];
-				for c in 0..4 {
-					for a in 0..3 {
-						corner[c][a] = f.p[a] + (cr[a] * sx[c] + cu[a] * sy[c]) * h;
+			let any = self.puffs.iter().any(|f| f.damage == damage);
+			if !any {
+				continue;
+			}
+			{
+				let mut verts = self.verts.borrow_mut();
+				verts.clear();
+				for f in &self.puffs {
+					if f.damage != damage {
+						continue;
 					}
-				}
-				let cu_: [f32; 4] = [u0, u0, u1, u1];
-				let cv_: [f32; 4] = [v1, v0, v0, v1];
-				glBegin(GL_TRIANGLE_FAN);
-				if damage {
-					glColor4f(0.67, 0.67, 0.67, 0.5 * fade);
-				} else {
-					glColor4f(0.63, 0.63, 0.78, 0.5 * fade);
-				}
-				glTexCoord2f(mid[0], mid[1]);
-				glVertex3f(f.p[0], f.p[1], f.p[2]);
-				for c in 0..=4 {
-					if damage {
-						glColor4f(0.2, 0.2, 0.2, 0.0);
+					let alpha = puff_alpha(f);
+					let h = f.size / 2.0;
+					let mut corner = [[0.0f32; 3]; 4];
+					let sx: [f32; 4] = [-1.0, -1.0, 1.0, 1.0];
+					let sy: [f32; 4] = [-1.0, 1.0, 1.0, -1.0];
+					for c in 0..4 {
+						for a in 0..3 {
+							corner[c][a] = f.p[a] + (cr[a] * sx[c] + cu[a] * sy[c]) * h;
+						}
+					}
+					let cu_: [f32; 4] = [u0, u0, u1, u1];
+					let cv_: [f32; 4] = [v1, v0, v0, v1];
+					// Only the middle fades (FUN_00446730).
+					let (center, rim) = if damage {
+						(col4((0.67, 0.67, 0.67, alpha)), col4((0.2, 0.2, 0.2, 0.0)))
 					} else {
-						glColor4f(0.39, 0.39, 0.39, 0.06 * fade);
+						(col4((0.63, 0.63, 0.78, alpha)), col4((0.39, 0.39, 0.39, 0.06)))
+					};
+					for c in 0..4 {
+						let n = (c + 1) % 4;
+						push_vert(&mut verts, f.p, [mid[0], mid[1]], center);
+						push_vert(&mut verts, corner[c], [cu_[c], cv_[c]], rim);
+						push_vert(&mut verts, corner[n], [cu_[n], cv_[n]], rim);
 					}
-					glTexCoord2f(cu_[c % 4], cv_[c % 4]);
-					glVertex3f(corner[c % 4][0], corner[c % 4][1], corner[c % 4][2]);
 				}
-				glEnd();
+				r.draw_vertices(&verts, None);
 			}
 		}
 		glColor4f(1.0, 1.0, 1.0, 1.0);
 		glDisable(GL_BLEND);
 		glDepthMask(GL_TRUE);
+		glEnable(GL_CULL_FACE);
 
-		// The flying bits: small meshes of s_sfx.pcx, tumbling.
-		for b in &self.bit_list {
-			let Some(mesh) = &b.mesh else { continue };
-			glPushMatrix();
-			glTranslatef(b.p[0], b.p[1], b.p[2]);
-			gl_rotate(b.rot[1], 0.0, 1.0, 0.0);
-			gl_rotate(b.rot[0], 1.0, 0.0, 0.0);
-			gl_rotate(b.rot[2], 0.0, 0.0, 1.0);
-			r.draw_mesh(mesh, self.sfx_tex, None);
-			glPopMatrix();
+		// The flying bits: small meshes of s_sfx.pcx, tumbling. The pieces' vertex
+		// alpha is at most 0.5, so bind's colour-key test (GREATER 0.5) would discard
+		// them whole; the original colour-keys on the texel alone, vertex alpha
+		// ignored — a reference of 0 keeps that (pink texels have alpha 0).
+		if !self.bit_list.is_empty() {
+			r.bind(self.sfx_tex);
+			glAlphaFunc(GL_GREATER, 0.0);
+			for b in &self.bit_list {
+				let Some(mesh) = &b.mesh else { continue };
+				glPushMatrix();
+				glTranslatef(b.p[0], b.p[1], b.p[2]);
+				gl_rotate(b.rot[1], 0.0, 1.0, 0.0);
+				gl_rotate(b.rot[0], 1.0, 0.0, 0.0);
+				gl_rotate(b.rot[2], 0.0, 0.0, 1.0);
+				r.draw_indexed(&mesh.vertices, &mesh.indices);
+				glPopMatrix();
+			}
 		}
-		for q in &self.pieces {
-			let Some(m) = &self.scenery_meshes[q.kind as usize][q.frame as usize] else { continue };
-			glPushMatrix();
-			glTranslatef(q.p[0], q.p[1], q.p[2]);
-			gl_rotate(q.rot[1] * 57.2958, 0.0, 1.0, 0.0);
-			gl_rotate(q.rot[0] * 57.2958, 1.0, 0.0, 0.0);
-			gl_rotate(q.rot[2] * 57.2958, 0.0, 0.0, 1.0);
-			glScalef(q.scale[0], q.scale[1], q.scale[2]);
-			r.draw_mesh(m, self.sfx_tex, None);
-			glPopMatrix();
+
+		// The scenery pieces: every piece's mesh vertices transformed here and put in a
+		// single triangle list instead of one draw call per piece. On the web (Emscripten's
+		// GL emulation) thousands of per-piece draw_mesh calls were the frame drop over
+		// sand and mud.
+		if !self.pieces.is_empty() {
+			r.bind(self.sfx_tex);
+			glAlphaFunc(GL_GREATER, 0.0);
+			let mut verts = self.verts.borrow_mut();
+			verts.clear();
+			for q in &self.pieces {
+				let Some(m) = &self.scenery_meshes[q.kind as usize][q.frame as usize] else { continue };
+				if m.indices.is_empty() {
+					continue;
+				}
+				// glTranslate(p) * glRotate(y) * glRotate(x) * glRotate(z) * glScale(s):
+				// scale the local vertex, rotate around z, y then x, then translate.
+				let (sz, cz) = q.rot[2].sin_cos();
+				let (sx, cx) = q.rot[0].sin_cos();
+				let (sy, cy) = q.rot[1].sin_cos();
+				let mut i = 0;
+				while i + 2 < m.indices.len() {
+					let mut tri = [MeshVertex::default(); 3];
+					let mut ok = true;
+					for t in 0..3 {
+						let vi = m.indices[i + t] as usize;
+						let Some(v) = m.vertices.get(vi) else {
+							ok = false;
+							break;
+						};
+						let mut x = v.x * q.scale[0];
+						let mut y = v.y * q.scale[1];
+						let mut z = v.z * q.scale[2];
+						// Rz, then Ry, then Rx (the original's FUN_00460730 order).
+						let (nx, ny) = (x * cz - y * sz, x * sz + y * cz);
+						x = nx;
+						y = ny;
+						let (nx, nz) = (x * cy + z * sy, -x * sy + z * cy);
+						x = nx;
+						z = nz;
+						let (ny, nz) = (y * cx - z * sx, y * sx + z * cx);
+						y = ny;
+						z = nz;
+						tri[t] = MeshVertex {
+							x: q.p[0] + x,
+							y: q.p[1] + y,
+							z: q.p[2] + z,
+							u: v.u,
+							v: v.v,
+							colour: v.colour,
+							..Default::default()
+						};
+					}
+					if !ok {
+						break;
+					}
+					if verts.len() > 60000 {
+						r.draw_vertices(&verts, None);
+						verts.clear();
+					}
+					verts.extend_from_slice(&tri);
+					i += 3;
+				}
+			}
+			r.draw_vertices(&verts, None);
+			glColor4f(1.0, 1.0, 1.0, 1.0);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	const DT: f32 = 1.0 / 30.0;
+	const WHEELS: [[f32; 3]; 2] = [[-8.0, 0.0, 0.0], [8.0, 0.0, 0.0]];
+
+	/// With a mesh for every kind, so that the pieces come.
+	fn effects() -> Effects {
+		let mut fx = Effects::default();
+		for m in &mut fx.scenery_meshes {
+			*m = vec![Some(Rc::new(Mesh::default()))];
+		}
+		fx.bits = vec![Some(Rc::new(Mesh::default()))];
+		fx
+	}
+
+	#[test]
+	fn a_skid_mark_covers_both_wheels_across_the_way_the_car_goes() {
+		let mut fx = effects();
+		fx.skid(&WHEELS, &[10.0, 0.0, 0.0], 3, 0.0);
+		assert!(fx.marks.is_empty());
+		fx.skid(&WHEELS, &[10.0, 0.0, 0.0], 4, 0.0);
+		fx.skid(&WHEELS, &[10.0, 0.0, 0.0], 10, DT);
+		assert_eq!(fx.marks.len(), 1);
+		let m = &fx.marks[0];
+		// Going along x, the mark is 4 wide in z.
+		assert_eq!(m.strips[0][0], [[-8.0, 0.0, 2.0], [-8.0, 0.0, -2.0]]);
+		assert_eq!(m.strips[1][0], [[8.0, 0.0, 2.0], [8.0, 0.0, -2.0]]);
+		// Each point as dark as the slide was there.
+		assert_eq!(m.alpha, [200, 104]);
+	}
+
+	#[test]
+	fn a_full_skid_mark_ends_and_a_new_one_needs_a_free_place() {
+		let mut fx = effects();
+		let v = [0.0, 0.0, 10.0];
+		for i in 0..100 {
+			fx.skid(&WHEELS, &v, 8, i as f32 * DT);
+		}
+		assert_eq!((fx.marks.len(), fx.marks[0].alpha.len()), (1, 49));
+		for i in 0..30 {
+			fx.skid(&WHEELS, &v, 0, 4.0 + i as f32 * 0.1);
+			fx.skid(&WHEELS, &v, 8, 4.05 + i as f32 * 0.1);
+		}
+		assert_eq!(fx.marks.len(), 20);
+		assert_eq!(fx.marks[0].alpha.len(), 49, "the oldest stays");
+		// The first is over at 20 s, also with the last one still open.
+		fx.update(DT, 20.5);
+		assert_eq!(fx.marks.len(), 19);
+		fx.skid(&WHEELS, &v, 0, 20.5);
+		fx.skid(&WHEELS, &v, 8, 20.6);
+		assert_eq!(fx.marks.len(), 20);
+	}
+
+	#[test]
+	fn the_points_of_a_mark_do_not_depend_on_the_frame_rate() {
+		let mut fx = effects();
+		for i in 0..144 {
+			fx.skid(&WHEELS, &[0.0, 0.0, 10.0], 8, i as f32 / 144.0);
+		}
+		assert!((25..=31).contains(&fx.marks[0].alpha.len()), "{}", fx.marks[0].alpha.len());
+	}
+
+	#[test]
+	fn tyre_and_wreck_smoke_have_their_own_places() {
+		let mut fx = effects();
+		for i in 0..100 {
+			fx.smoke(&[i as f32, 0.0, 0.0], &[0.0; 3], false);
+		}
+		fx.smoke(&[0.0; 3], &[0.0; 3], true);
+		assert_eq!(fx.puffs.iter().filter(|f| !f.damage).count(), 70);
+		assert_eq!(fx.puffs.iter().filter(|f| f.damage).count(), 1);
+		assert_eq!(fx.puffs[0].p[0], 0.0, "the first is not pushed out");
+		fx.update(0.11, 0.0);
+		assert!(fx.puffs.is_empty());
+	}
+
+	#[test]
+	fn pieces_start_unturned_and_move_off_at_their_own_speed() {
+		let dir = [0.0, 0.0, 1.0];
+		for (kind, carry) in [
+			(Effects::LEAVES, [0.0, 0.0, 11.0]),
+			(Effects::BIRDS, [0.0, 5.0, 11.0]),
+			(Effects::MAIL, [0.0, 0.0, 1.0]),
+			(Effects::TRASH, [0.0, 0.0, 6.0]),
+		] {
+			let mut fx = effects();
+			fx.scenery(kind, &[0.0; 3], &dir, 10.0, DT);
+			assert!(!fx.pieces.is_empty());
+			for q in &fx.pieces {
+				assert_eq!((q.rot, q.carry), ([0.0; 3], carry));
+			}
+		}
+	}
+
+	#[test]
+	fn birds_never_turn() {
+		let mut fx = effects();
+		fx.scenery(Effects::BIRDS, &[0.0; 3], &[0.0, 0.0, 1.0], 10.0, DT);
+		for i in 0..30 {
+			fx.update(DT, i as f32 * DT);
+		}
+		assert!(!fx.pieces.is_empty() && fx.pieces.iter().all(|q| q.rot == [0.0; 3] && q.p[1] > 20.0));
+	}
+
+	#[test]
+	fn a_bounce_keeps_the_way_along_the_ground() {
+		let mut fx = effects();
+		fx.pieces.push(Piece {
+			kind: Effects::TRASH,
+			p: [0.0, 0.2, 0.0],
+			v: [7.0, -20.0, 3.0],
+			life: 5.0,
+			..Default::default()
+		});
+		fx.update(DT, 0.0);
+		let q = &fx.pieces[0];
+		assert_eq!((q.v[0], q.v[2], q.settled), (7.0, 3.0, false));
+		assert!(q.v[1] >= 12.5 && q.v[1] <= 22.5, "{}", q.v[1]);
+	}
+
+	#[test]
+	fn a_spray_stretches_with_the_speed_of_now() {
+		let mut fx = effects();
+		for _ in 0..10 {
+			fx.scenery(Effects::MUD, &[0.0; 3], &[0.0, 0.0, 1.0], 40.0, DT);
+		}
+		assert!(!fx.pieces.is_empty() && fx.pieces.iter().all(|q| q.scale[0] >= 0.79));
+		fx.player_speed = 0.0;
+		fx.update(DT, 0.0);
+		assert!(fx.pieces.iter().all(|q| q.scale == [0.1, 1.0, 0.1]));
 	}
 }

@@ -1,12 +1,17 @@
 //! What the cars drive on and bump into, built from the road. The original hands the road's
 //! polygons to the Ipion physics library (Rd_chunk.cpp: one physical object per chunk,
 //! "ChunkMaterial"); the port keeps its own simple version: the road's level triangles (up
-//! to ~40 degrees) are the ground, steeper ones (guard rails, kerbs, walls, embankments,
+//! to ~50 degrees) are the ground, steeper ones (guard rails, kerbs, walls, embankments,
 //! bridge sides) are walls; with them the stage's rails and solid objects, which block from
 //! both sides.
 
 use crate::engine::mesh::Mesh;
 use crate::engine::road::Road;
+
+/// The least upright a face can be and still be ground. The original has no such limit; the
+/// port's is above the steepest side of the sand heap (1_zand, 48 degrees) that stage 1's
+/// left lane runs over at its roadworks.
+const GROUND_NORMAL: f32 = 0.64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct GroundHit {
@@ -33,6 +38,11 @@ struct Tri {
 	normal: [f32; 3],
 	list: i32,
 	colour: u32,
+	/// Footprint bounds, for rejecting most triangles before the barycentric test.
+	minx: f32,
+	maxx: f32,
+	minz: f32,
+	maxz: f32,
 }
 
 /// An upright triangle, seen from the side: its base edge in the ground plane, and its
@@ -44,6 +54,9 @@ struct Wall {
 	z0: f32,
 	x1: f32,
 	z1: f32,
+	ex: f32,
+	ez: f32,
+	l2: f32,
 	s: [f32; 3],
 	y: [f32; 3],
 	ymin: f32,
@@ -65,6 +78,28 @@ struct Chunk {
 #[derive(Default)]
 pub struct CollisionWorld {
 	chunks: Vec<Chunk>,
+	/// The lamp posts lying on the road.
+	pub poles: Vec<Pole>,
+}
+
+/// A round pole lying down: from where to where its underside is, and how thick it is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pole {
+	pub from: [f32; 3],
+	pub to: [f32; 3],
+	pub thick: f32,
+}
+
+impl Pole {
+	/// How high its top is at (x, z), if it is there.
+	fn top(&self, x: f32, z: f32) -> Option<f32> {
+		let d = [0, 1, 2].map(|k| self.to[k] - self.from[k]);
+		let (px, pz) = (x - self.from[0], z - self.from[2]);
+		let t = ((px * d[0] + pz * d[2]) / (d[0] * d[0] + d[2] * d[2]).max(1e-6)).clamp(0.0, 1.0);
+		let off = (px - d[0] * t).hypot(pz - d[2] * t);
+		let r = self.thick / 2.0;
+		(off < r).then(|| self.from[1] + d[1] * t + r + (r * r - off * off).sqrt())
+	}
 }
 
 /// Chunks searched either side of the given one.
@@ -238,7 +273,18 @@ impl CollisionWorld {
 		two_sided: bool,
 	) {
 		let c = &mut self.chunks[chunk as usize];
-		let mut tr = Tri { a: *a, b: *b, c: *c3, normal: [0.0; 3], list: 0, colour: 0 };
+		let mut tr = Tri {
+			a: *a,
+			b: *b,
+			c: *c3,
+			normal: [0.0; 3],
+			list: 0,
+			colour: 0,
+			minx: min3(a[0], b[0], c3[0]),
+			maxx: max3(a[0], b[0], c3[0]),
+			minz: min3(a[2], b[2], c3[2]),
+			maxz: max3(a[2], b[2], c3[2]),
+		};
 		let mut u = [0f32; 3];
 		let mut w = [0f32; 3];
 		for k in 0..3 {
@@ -261,14 +307,14 @@ impl CollisionWorld {
 				*x = -*x;
 			}
 		}
-		if n[1] > 0.75 {
+		if n[1] > GROUND_NORMAL {
 			tr.normal = n;
 			tr.list = list;
 			tr.colour = colour;
 			c.ground.push(tr);
 			return;
 		}
-		// An upright or steep face (over ~40 degrees): its longest horizontal edge is the
+		// An upright or steep face (over ~50 degrees): its longest horizontal edge is the
 		// wall.
 		let e = [[tr.a, tr.b], [tr.b, tr.c], [tr.c, tr.a]];
 		let mut best = 0;
@@ -290,6 +336,9 @@ impl CollisionWorld {
 			z0: e[best][0][2],
 			x1: e[best][1][0],
 			z1: e[best][1][2],
+			ex: e[best][1][0] - e[best][0][0],
+			ez: e[best][1][2] - e[best][0][2],
+			l2: bl,
 			ymin: min3(tr.a[1], tr.b[1], tr.c[1]),
 			ymax: max3(tr.a[1], tr.b[1], tr.c[1]),
 			..Wall::default()
@@ -355,6 +404,41 @@ impl CollisionWorld {
 		best
 	}
 
+	/// The chunk a car at (x, z) is in (FUN_004af230): the last one it has passed the line
+	/// of, through the chunk's place and square to the way from the one before to the one
+	/// after (FUN_004ad080). hint: the one it was in; none: from the nearest.
+	pub fn chunk_at(&self, x: f32, z: f32, hint: i32) -> i32 {
+		let n = self.chunks.len() as i32;
+		if n < 3 {
+			return self.nearest_chunk(x, z, hint);
+		}
+		let passed = |i: i32| {
+			// The last one has the line of the one before (FUN_004ae570).
+			let k = if i == n - 1 { i - 1 } else { i };
+			let (a, b) = (&self.chunks[((k + n - 1) % n) as usize].pos, &self.chunks[((k + 1) % n) as usize].pos);
+			let p = &self.chunks[i as usize].pos;
+			(x - p[0]) * (b[0] - a[0]) + (z - p[2]) * (b[2] - a[2]) >= 0.0
+		};
+		let mut at = if hint < 0 || hint >= n { self.nearest_chunk(x, z, -1) } else { hint };
+		if passed(at) {
+			for _ in 0..NEAR {
+				let next = (at + 1) % n;
+				if !passed(next) {
+					break;
+				}
+				at = next;
+			}
+		} else {
+			for _ in 0..NEAR {
+				at = (at + n - 1) % n;
+				if passed(at) {
+					break;
+				}
+			}
+		}
+		at
+	}
+
 	/// The highest ground at (x, z) no higher than y_max, in the chunks around chunk; None if
 	/// there is none (off the edge of the world).
 	pub fn ground(&self, x: f32, z: f32, y_max: f32, chunk: i32) -> Option<GroundHit> {
@@ -363,6 +447,9 @@ impl CollisionWorld {
 		for k in -NEAR..=NEAR {
 			let c = &self.chunks[(((chunk + k) % n + n) % n) as usize];
 			for t in &c.ground {
+				if x < t.minx - 1e-4 || x > t.maxx + 1e-4 || z < t.minz - 1e-4 || z > t.maxz + 1e-4 {
+					continue;
+				}
 				let Some(y) = height_in(&t.a, &t.b, &t.c, x, z) else {
 					continue;
 				};
@@ -374,30 +461,40 @@ impl CollisionWorld {
 				}
 			}
 		}
+		if let Some(h) = &mut hit {
+			for y in self.poles.iter().filter_map(|p| p.top(x, z)).filter(|&y| y <= y_max) {
+				h.y = h.y.max(y);
+			}
+		}
 		hit
 	}
 
 	/// Pushes a circle (centre x, z; radius r; vertical extent y0..y1) out of the walls around
-	/// chunk. Returns the summed push direction (x, z) if it touched one.
+	/// chunk. Returns the way it was pushed over all (x, z) if it touched one, zero where
+	/// opposite walls held it in place.
 	pub fn push_out(&self, x: &mut f32, z: &mut f32, r: f32, y0: f32, y1: f32, chunk: i32) -> Option<[f32; 2]> {
 		let n = self.chunks.len() as i32;
 		let mut touched = false;
-		let mut nout = [0f32; 2];
+		let from = [*x, *z];
 		for k in -NEAR..=NEAR {
 			let c = &self.chunks[(((chunk + k) % n + n) % n) as usize];
 			for w in &c.walls {
 				if w.ymax < y0 || w.ymin > y1 {
 					continue;
 				}
-				let ex = w.x1 - w.x0;
-				let ez = w.z1 - w.z0;
-				let l2 = ex * ex + ez * ez;
+				let (ex, ez, l2) = if w.l2 > 0.0 {
+					(w.ex, w.ez, w.l2)
+				} else {
+					let ex = w.x1 - w.x0;
+					let ez = w.z1 - w.z0;
+					(ex, ez, ex * ex + ez * ez)
+				};
 				let mut t = ((*x - w.x0) * ex + (*z - w.z0) * ez) / l2;
 				t = t.clamp(0.0, 1.0);
 				let Some((bottom, top)) = w.extent(t) else {
 					continue;
 				};
-				if top < y0 || bottom > y1 || top - bottom < 4.0 {
+				if top < y0 || bottom > y1 {
 					continue;
 				}
 				let px = w.x0 + ex * t;
@@ -429,12 +526,12 @@ impl CollisionWorld {
 				}
 				*x += nx * (r - d);
 				*z += nz * (r - d);
-				nout[0] += nx;
-				nout[1] += nz;
 				touched = true;
 			}
 		}
-		if touched { Some(nout) } else { None }
+		let way = [*x - from[0], *z - from[1]];
+		let far = way[0].hypot(way[1]);
+		touched.then(|| if far > 1e-3 { [way[0] / far, way[1] / far] } else { [0.0; 2] })
 	}
 
 	pub fn chunk_count(&self) -> i32 {
@@ -445,6 +542,20 @@ impl CollisionWorld {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_car_is_in_the_chunk_it_passed_last() {
+		let mut world = CollisionWorld::default();
+		// A ring of eight, 100 apart along each side.
+		for p in [[0, 0], [0, 100], [0, 200], [100, 200], [200, 200], [200, 100], [200, 0], [100, 0]] {
+			world.chunks.push(Chunk { pos: [p[0] as f32, 0.0, p[1] as f32], ..Default::default() });
+		}
+		assert_eq!(world.chunk_at(5.0, 99.0, 0), 0);
+		assert_eq!(world.chunk_at(5.0, 101.0, 0), 1);
+		assert_eq!(world.chunk_at(5.0, 99.0, 1), 0);
+		assert_eq!(world.chunk_at(5.0, 99.0, -1), 0);
+		assert_eq!(world.chunk_at(-5.0, 20.0, 7), 0);
+	}
 
 	#[test]
 	fn the_road_is_ground_under_its_chunks() {
@@ -484,6 +595,26 @@ mod tests {
 
 	/// A collision shape that is one flat face (the trees' e00_col1, the traffic lights'
 	/// 0_col6) blocks from both sides.
+	#[test]
+	fn a_low_wall_blocks_all_along() {
+		use crate::engine::mesh::{Mesh, MeshVertex};
+		// A face 5 high and 127 long, 9 over the ground, of two triangles (the back of stage
+		// 2's benches): no gap where each of them is thin.
+		let mut m = Mesh::default();
+		for [y, z] in [[9.0, 0.0], [14.0, 0.0], [9.0, 127.0], [14.0, 127.0]] {
+			m.vertices.push(MeshVertex { y, z, ..Default::default() });
+		}
+		m.indices = vec![0, 1, 2, 2, 1, 3];
+		let mut world = CollisionWorld::default();
+		world.chunks.push(Default::default());
+		world.add_mesh(&m, &[0.0; 3], &[0.0; 3], 0);
+		for i in 0..=20 {
+			let (mut x, mut z) = (6.0, 127.0 * i as f32 / 20.0);
+			let way = world.push_out(&mut x, &mut z, 10.0, 5.0, 13.0, 0).expect("held off");
+			assert!((x - 10.0).abs() < 0.01 && way[0] > 0.99, "at {z}: {x} {way:?}");
+		}
+	}
+
 	#[test]
 	fn a_flat_solid_object_blocks_from_both_sides() {
 		let mut road = Road::default();

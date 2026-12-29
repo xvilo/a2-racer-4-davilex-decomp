@@ -164,6 +164,14 @@ impl IniFile {
 		self.find(section, key).and_then(|l| strtol(&l.value)).unwrap_or(def)
 	}
 
+	/// true/false, or a number.
+	pub fn get_bool(&self, section: &str, key: &str, def: bool) -> bool {
+		self.find(section, key).map_or(def, |l| {
+			let v = l.value.trim();
+			if v.eq_ignore_ascii_case("true") { true } else { strtol(v).map_or(def, |n| n != 0) }
+		})
+	}
+
 	pub fn get_float(&self, section: &str, key: &str, def: f64) -> f64 {
 		self.find(section, key).and_then(|l| strtod(&l.value)).unwrap_or(def)
 	}

@@ -11,19 +11,22 @@
     --accent: #ffb000; --accent-text: #1a1200; --bad: #ff6b5b; --good: #6bd38a;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
   body {
     background: var(--bg); color: var(--text);
     font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
     display: flex; flex-direction: column; align-items: center;
   }
-  header { width: 100%; max-width: 960px; padding: 16px 16px 8px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  header { width: 100%; max-width: 1280px; padding: 12px 16px 8px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
   h1 { margin: 0; font-size: 22px; letter-spacing: .02em; }
   header span { color: var(--muted); font-size: 13px; }
   header a { color: var(--muted); margin-left: auto; font-size: 13px; }
-  main { width: 100%; max-width: 960px; padding: 0 16px 16px; }
-  #stage { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #000; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-  canvas { display: block; width: 100%; height: 100%; outline: none; }
+  main { width: 100%; max-width: 1280px; padding: 0 16px; display: flex; flex-direction: column; align-items: center; min-height: 0; }
+  #stage { position: relative; width: min(100%, calc((100vh - 105px) * 4 / 3)); max-width: 100%; aspect-ratio: 4 / 3; background: #000; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+  #fps { position: absolute; left: 8px; bottom: 8px; background: rgba(0,0,0,.55); color: #fff; padding: 2px 8px; border-radius: 4px; font-size: 12px; pointer-events: none; display: none; z-index: 3; }
+  #stage:fullscreen { width: 100vw; height: 100vh; max-width: none; aspect-ratio: auto; border: 0; border-radius: 0; display: flex; align-items: center; justify-content: center; }
+  #stage:fullscreen canvas { width: min(100vw, 133.333vh); height: min(100vh, 75vw); }
   #setup {
     position: absolute; inset: 0; overflow: auto; padding: 24px;
     display: flex; flex-direction: column; justify-content: center; gap: 14px;
@@ -52,7 +55,7 @@
   input[type=file] { display: none; }
   #status { color: var(--muted); font-size: 13px; }
   #status.bad { color: var(--bad); }
-  #bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding-top: 10px; color: var(--muted); font-size: 13px; }
+  #bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: center; padding-top: 8px; color: var(--muted); font-size: 13px; width: 100%; max-width: 1280px; }
   #bar .keys { flex: 1; min-width: 14em; }
   pre#log { white-space: pre-wrap; max-height: 9em; overflow: auto; margin: 10px 0 0; font-size: 12px; color: var(--muted); }
   pre#log:empty { display: none; }
@@ -67,6 +70,7 @@
 <main>
   <div id="stage">
     <canvas id="canvas" width="800" height="600" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+    <div id="fps"></div>
     <div id="setup">
       <p>The game's data isn't part of this site. The page downloads the CD image from the
          <a href="https://archive.org/details/a2rcriv" style="color:inherit">Internet Archive</a>, or you choose your own copy.
@@ -117,10 +121,70 @@ const log = text => { const l = $('log'); l.textContent += text + '\n'; l.scroll
 let discFile = null;
 let download = null;
 let running = false;
-let syncing = false;
 
 function exists(path) {
   try { FS.stat(path); return true; } catch (e) { return false; }
+}
+
+
+// SHA-1 of a byte array as hex. crypto.subtle is only available in secure contexts
+// (HTTPS or localhost), so plain-HTTP LAN/Tailscale pages use the JS fallback.
+async function sha1Hex(data) {
+  if (globalThis.crypto && crypto.subtle) {
+    return [...new Uint8Array(await crypto.subtle.digest('SHA-1', data))]
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const w = new Uint32Array(80);
+  let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+  const block = off => {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 80; i++) {
+      const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+      w[i] = (x << 1) | (x >>> 31);
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const t = ((((a << 5) | (a >>> 27)) >>> 0) + f + e + k + w[i]) >>> 0;
+      e = d; d = c; c = ((b << 30) | (b >>> 2)) >>> 0; b = a; a = t;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+  };
+  let off = 0;
+  for (; off + 64 <= data.length; off += 64) block(off);
+  const rem = data.length - off;
+  const pad = new Uint8Array(rem < 56 ? 64 : 128);
+  pad.set(data.subarray(off));
+  pad[rem] = 0x80;
+  const pdv = new DataView(pad.buffer);
+  pdv.setUint32(pad.length - 8, Math.floor(data.length / 0x20000000), false);
+  pdv.setUint32(pad.length - 4, (data.length << 3) >>> 0, false);
+  for (let p = 0; p < pad.length; p += 64) {
+    for (let i = 0; i < 16; i++) w[i] = pdv.getUint32(p + i * 4, false);
+    for (let i = 16; i < 80; i++) {
+      const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+      w[i] = (x << 1) | (x >>> 31);
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const t = ((((a << 5) | (a >>> 27)) >>> 0) + f + e + k + w[i]) >>> 0;
+      e = d; d = c; c = ((b << 30) | (b >>> 2)) >>> 0; b = a; a = t;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4].map(x => x.toString(16).padStart(8, '0')).join('');
 }
 
 function hasDisc() {
@@ -135,12 +199,25 @@ function mkdirs(path) {
   }
 }
 
+let syncChain = Promise.resolve();
+let syncQueued = false;
 function sync() {
-  return new Promise(resolve => {
-    if (syncing) return resolve();
-    syncing = true;
-    FS.syncfs(false, err => { syncing = false; if (err) log('storage: ' + err); resolve(); });
-  });
+  // Serialize syncfs calls: Emscripten allows only one at a time, and a second call
+  // made while one is running must still write the newest saves before the page closes.
+  // The chain must never reject: one failed sync (e.g. the DB closing at unload) must
+  // not wedge every later save, including the one onExit waits for.
+  if (syncQueued) return syncChain;
+  syncQueued = true;
+  syncChain = syncChain.catch(() => {}).then(() => new Promise(resolve => {
+    syncQueued = false;
+    try {
+      FS.syncfs(false, err => { if (err) log('storage: ' + err); resolve(); });
+    } catch (e) {
+      log('storage: ' + e);
+      resolve();
+    }
+  }));
+  return syncChain;
 }
 
 function refresh() {
@@ -177,8 +254,7 @@ async function downloadDisc() {
     }
     if (n !== ARCHIVE_SIZE) throw new Error('the download stopped early');
     $('fetch-state').textContent = 'Checking the download…';
-    const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-1', data))]
-      .map(b => b.toString(16).padStart(2, '0')).join('');
+    const hash = await sha1Hex(new Uint8Array(data));
     if (hash !== ARCHIVE_SHA1) throw new Error('it is not the expected CD image');
     if (!discFile) discFile = { name: 'A2RACER4.bin from the Internet Archive', size: n, data };
   } catch (e) {
@@ -272,7 +348,7 @@ async function unpackDisc(src) {
   for (const r of records(top)) {
     if ((r[25] & 2) && name(r).toLowerCase() === 'data') {
       await unpack(rd32(r, 2), rd32(r, 10), DISC);
-      log('unpacked ' + files + ' files');
+      console.log('unpacked ' + files + ' files');
       return;
     }
   }
@@ -308,7 +384,31 @@ $('forget').onclick = async () => {
   refresh();
 };
 
-$('fullscreen').onclick = () => Module.requestFullscreen(false, false);
+// Cap the drawing-buffer size: SDL sizes the canvas to its CSS size (times the device
+// pixel ratio), so a large/Retina/fullscreen window would render millions of pixels for
+// a 640x480/800x600 game (in software WebGL that alone can halve the frame rate). The
+// page CSS upscales the 800x600 buffer, as a CRT would have.
+function capCanvas() {
+  const c = $('canvas');
+  const w = Math.min(Math.max(c.clientWidth || 800, 320), 800);
+  const h = Math.round(w * 3 / 4);
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+}
+window.addEventListener('resize', () => setTimeout(capCanvas, 0));
+document.addEventListener('fullscreenchange', () => setTimeout(capCanvas, 0));
+
+$('fullscreen').onclick = () => {
+  // Plain DOM fullscreen on the stage (Emscripten's Module.requestFullscreen does not
+  // exist in current builds, and it would reparent the canvas into a fresh div).
+  if (document.fullscreenElement) {
+    document.exitFullscreen?.();
+  } else {
+    $('stage').requestFullscreen?.()?.catch?.(() => {});
+  }
+  $('canvas').focus();
+};
+document.addEventListener('fullscreenchange', () => $('canvas').focus());
+$('canvas').addEventListener('pointerdown', () => $('canvas').focus());
 
 $('play').onclick = async () => {
   $('play').disabled = true;
@@ -321,7 +421,7 @@ $('play').onclick = async () => {
       status('Storing the game files in this browser…');
       await sync();
     } catch (e) {
-      rm(DISC);
+      try { rm(DISC); } catch (_) {}
       status('Could not unpack the CD image: ' + (e.message || e), true);
       log('unpack: ' + (e.stack || e));
       discFile = null;
@@ -334,16 +434,39 @@ $('play').onclick = async () => {
   $('fullscreen').disabled = false;
   $('canvas').focus();
   Module.callMain(['--data', DISC]);
+  setTimeout(capCanvas, 0);
 };
 
 // Saves are written by the game whenever it likes; store them regularly.
 setInterval(() => { if (running) sync(); }, 3000);
 document.addEventListener('visibilitychange', () => { if (document.hidden && running) sync(); });
+window.addEventListener('pagehide', () => { if (running) sync(); });
+
+// Presented-frame rate (a2_wait_frame counts one per frame the game presents).
+let fpsLast = { t: performance.now(), n: 0 };
+setInterval(() => {
+  const n = window.__a2frames || 0;
+  const now = performance.now();
+  const el = $('fps');
+  if (n > 0) {
+    el.style.display = 'block';
+    el.textContent = Math.round((n - fpsLast.n) * 1000 / Math.max(1, now - fpsLast.t)) + ' fps';
+  }
+  fpsLast = { t: now, n };
+}, 500);
 
 var Module = {
+  // Cache-bust the WASM so a browser that cached an older build cannot keep running a
+  // stale (e.g. cropped) renderer after the page itself updated.
+  locateFile: path => path.endsWith('.wasm') ? path + '?v=20261224h' : path,
   canvas: $('canvas'),
   print: text => console.log(text),
-  printErr: text => { console.warn(text); log(text); },
+  printErr: text => {
+    // Emscripten always warns about its GL immediate-mode emulation; that is expected.
+    if (/^WARNING: using emscripten GL/.test(text)) return;
+    console.warn(text);
+    log(text);
+  },
   preRun: [() => {
     FS.mkdir(ROOT);
     FS.mount(IDBFS, {}, ROOT);
@@ -361,14 +484,23 @@ var Module = {
     $('setup').hidden = false;
     discFile = null;
     refresh();
-    $('play').hidden = true;
-    status(code === 0 ? 'The game has ended. Reload the page to play again.'
-      : 'The game stopped (see the messages below). Reload the page to try again.', code !== 0);
+    $('play').hidden = false;
+    $('play').textContent = 'Play again';
+    $('play').disabled = false;
+    $('play').onclick = () => location.reload();
+    status(code === 0 ? 'The game has ended.' : 'The game stopped (see the messages below).', code !== 0);
   },
-  onAbort: what => { status('The game crashed: ' + what, true); $('setup').hidden = false; },
+  onAbort: what => {
+    running = false;
+    status('The game crashed: ' + what, true);
+    $('setup').hidden = false;
+    $('play').hidden = false;
+    $('play').disabled = false;
+    $('play').onclick = () => location.reload();
+  },
 };
 window.addEventListener('error', e => log(String(e.message)));
 </script>
-<script src="a2racer4.js" async></script>
+<script src="a2racer4.js?v=20261224h" async></script>
 </body>
 </html>

@@ -60,6 +60,8 @@ pub const TXT_TIME: i32 = 35;
 pub const TXT_RECORD: i32 = 36;
 pub const TXT_LAST: i32 = 37;
 pub const TXT_POS: i32 = 38;
+/// SCHADE
+pub const TXT_DAMAGE: i32 = 55;
 /// RONDE
 pub const TXT_LAP: i32 = 39;
 /// TOTAL LOSS
@@ -82,6 +84,8 @@ pub const TXT_WARNING_2: i32 = 50;
 /// FLITS BONUS  +100 EURO
 pub const TXT_RADAR_BONUS: i32 = 51;
 pub const TXT_SPEED: i32 = 54;
+/// After putting the car back with Enter (Gm_main.cpp FUN_0044cf90)
+pub const TXT_RESET_DONE: i32 = 66;
 /// FLITS BOETE  -50 EURO
 pub const TXT_FLASH_FINE: i32 = 67;
 /// DRUK ENTER/RETURN VOOR RESET

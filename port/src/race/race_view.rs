@@ -8,6 +8,7 @@ use crate::engine::texture::TextureManager;
 use crate::game::track::{MeshCache, Track};
 use crate::platform::gl::*;
 use crate::platform::sys::*;
+use crate::race::camera;
 use crate::res::archive::NamedArchive;
 
 const PI: f32 = 3.14159265;
@@ -88,10 +89,12 @@ pub fn race_view(data_dir: &str, rcs: &Rc<NamedArchive>, stage: i32, league: i32
 		let target = [ahead[0], ahead[1] + 20.0, ahead[2]];
 
 		let Some((w, h)) = sys_gl_begin_frame() else { break };
-		gl_perspective(60.0 * PI / 180.0, w as f32 / h as f32, 4.0, 30000.0);
+		let aspect = w as f32 / h as f32;
+		gl_perspective(camera::vertical_fov(camera::FOV, aspect), aspect, camera::near_plane(camera::FOV), camera::FAR);
 		glEnable(GL_DEPTH_TEST);
 		glDepthFunc(GL_LEQUAL);
-		glDisable(GL_CULL_FACE);
+		glEnable(GL_CULL_FACE);
+		glFrontFace(GL_CW);
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE as GLint);
 		gl_look_at(&eye, &target);
 		// The sky around the camera, behind everything.
@@ -101,6 +104,7 @@ pub fn race_view(data_dir: &str, rcs: &Rc<NamedArchive>, stage: i32, league: i32
 		{
 			glPushMatrix();
 			glTranslatef(eye[0], eye[1], eye[2]);
+			glScalef(10.0, 4.0, 10.0);
 			glDepthMask(GL_FALSE);
 			r.draw_mesh(&m, textures.get(&sky[0].texture), None);
 			glDepthMask(GL_TRUE);
@@ -119,13 +123,25 @@ pub fn race_view(data_dir: &str, rcs: &Rc<NamedArchive>, stage: i32, league: i32
 			if frames.is_empty() {
 				continue;
 			}
-			let Some(m) = meshes.get(&frames[0].mesh) else { continue };
+			// Like the race: an object's animation is its parts drawn together, except
+			// the time-stepped ones (12, lights 4) and the car-shaped ones (9, 28).
+			let single = o.r#type == 4 || o.r#type == 9 || o.r#type == 12 || o.r#type == 28;
 			glPushMatrix();
 			glTranslatef(o.pos[0], o.pos[1], o.pos[2]);
 			gl_rotate(o.rot[1], 0.0, 1.0, 0.0);
 			gl_rotate(o.rot[0], 1.0, 0.0, 0.0);
 			gl_rotate(o.rot[2], 0.0, 0.0, 1.0);
-			r.draw_mesh(&m, textures.get(&frames[0].texture), None);
+			if single {
+				if let Some(m) = meshes.get(&frames[0].mesh) {
+					r.draw_mesh(&m, textures.get(&frames[0].texture), None);
+				}
+			} else {
+				for fr in frames {
+					if let Some(m) = meshes.get(&fr.mesh) {
+						r.draw_mesh(&m, textures.get(&fr.texture), None);
+					}
+				}
+			}
 			glPopMatrix();
 		}
 		sys_gl_end_frame();
